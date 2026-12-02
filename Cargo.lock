@@ -3038,6 +3038,7 @@ dependencies = [
  "ort",
  "rfd",
  "serde",
+ "windows",
  "windows-sys 0.61.2",
  "winres",
 ]

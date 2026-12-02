@@ -7,14 +7,19 @@ pub enum Icon {
     Folder,
     ChevronLeft,
     ChevronRight,
-    ZoomIn,
-    ZoomOut,
+    ChevronUp,
+    ChevronDown,
+    Tile,
     Fit,
+    Actual100,
     Settings,
     TextScan,
     Edit,
+    ColorMix,
     Annotate,
     Close,
+    Play,
+    Pause,
 }
 
 /// 图标外框尺寸（点）。
@@ -25,16 +30,21 @@ impl Icon {
     pub fn paint(&self, painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
         match self {
             Icon::Folder => folder(painter, center, size, color),
-            Icon::ChevronLeft => chevron(painter, center, size, color, -1.0),
-            Icon::ChevronRight => chevron(painter, center, size, color, 1.0),
-            Icon::ZoomIn => magnifier(painter, center, size, color, true),
-            Icon::ZoomOut => magnifier(painter, center, size, color, false),
+            Icon::ChevronLeft => chevron(painter, center, size, color, egui::vec2(-1.0, 0.0)),
+            Icon::ChevronRight => chevron(painter, center, size, color, egui::vec2(1.0, 0.0)),
+            Icon::ChevronUp => chevron(painter, center, size, color, egui::vec2(0.0, -1.0)),
+            Icon::ChevronDown => chevron(painter, center, size, color, egui::vec2(0.0, 1.0)),
+            Icon::Tile => tile(painter, center, size, color),
             Icon::Fit => fit(painter, center, size, color),
+            Icon::Actual100 => actual_100(painter, center, size, color),
             Icon::Settings => settings(painter, center, size, color),
             Icon::TextScan => text_scan(painter, center, size, color),
             Icon::Edit => edit(painter, center, size, color),
+            Icon::ColorMix => color_mix(painter, center, size, color),
             Icon::Annotate => annotate(painter, center, size, color),
             Icon::Close => close(painter, center, size, color),
+            Icon::Play => play(painter, center, size, color),
+            Icon::Pause => pause(painter, center, size, color),
         }
     }
 }
@@ -86,52 +96,44 @@ fn folder(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
     painter.rect_filled(body, radius, color);
 }
 
-/// 左右箭头。
-fn chevron(painter: &egui::Painter, center: Pos2, size: f32, color: Color32, dir: f32) {
+/// 箭头：沿给定方向画一个尖角，方向取单位向量。
+fn chevron(painter: &egui::Painter, center: Pos2, size: f32, color: Color32, dir: egui::Vec2) {
     let s = size;
-    let tip = center.x + dir * 0.22 * s;
-    let back = center.x - dir * 0.10 * s;
-    let points = vec![
-        egui::pos2(back, center.y - 0.30 * s),
-        egui::pos2(tip, center.y),
-        egui::pos2(back, center.y + 0.30 * s),
-    ];
+    let tip = center + dir * 0.22 * s;
+    let back = center - dir * 0.10 * s;
+    // 尖角的两条边沿着与箭头垂直的方向展开。
+    let side = egui::Vec2::new(-dir.y, dir.x) * 0.30 * s;
+    let points = vec![back + side, tip, back - side];
     painter.add(egui::Shape::line(
         points,
         Stroke::new(stroke_of(s), color),
     ));
 }
 
-/// 放大镜，中间带加号或减号。
-fn magnifier(painter: &egui::Painter, center: Pos2, size: f32, color: Color32, plus: bool) {
+/// 平铺窗口：外框是窗口，斜向双箭头表示图片按比例撑到窗口边界。
+fn tile(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
     let s = size;
-    let lens = egui::pos2(center.x - 0.08 * s, center.y - 0.08 * s);
-    let radius = 0.28 * s;
     let w = stroke_of(s);
-    painter.circle_stroke(lens, radius, Stroke::new(w, color));
-    painter.add(egui::Shape::line_segment(
-        [
-            egui::pos2(lens.x + radius * 0.7, lens.y + radius * 0.7),
-            egui::pos2(center.x + 0.34 * s, center.y + 0.34 * s),
-        ],
+    let frame = egui::Rect::from_min_max(
+        egui::pos2(center.x - 0.40 * s, center.y - 0.32 * s),
+        egui::pos2(center.x + 0.40 * s, center.y + 0.32 * s),
+    );
+    painter.add(egui::Shape::rect_stroke(
+        frame,
+        CornerRadius::from(0.06 * s),
         Stroke::new(w, color),
+        egui::StrokeKind::Middle,
     ));
-    let arm = 0.16 * s;
-    painter.add(egui::Shape::line_segment(
-        [
-            egui::pos2(lens.x - arm, lens.y),
-            egui::pos2(lens.x + arm, lens.y),
-        ],
-        Stroke::new(w, color),
-    ));
-    if plus {
-        painter.add(egui::Shape::line_segment(
-            [
-                egui::pos2(lens.x, lens.y - arm),
-                egui::pos2(lens.x, lens.y + arm),
-            ],
-            Stroke::new(w, color),
-        ));
+    // 斜向双箭头：两端各一个箭头尖，表示向窗口边界撑开。
+    let from = egui::pos2(center.x - 0.19 * s, center.y + 0.13 * s);
+    let to = egui::pos2(center.x + 0.19 * s, center.y - 0.13 * s);
+    painter.add(egui::Shape::line_segment([from, to], Stroke::new(w, color)));
+    let head = 0.11 * s;
+    for (tip, tail) in [(to, from), (from, to)] {
+        let dir = (tip - tail).normalized();
+        let perp = egui::vec2(-dir.y, dir.x) * head;
+        painter.add(egui::Shape::line_segment([tip - perp, tip], Stroke::new(w, color)));
+        painter.add(egui::Shape::line_segment([tip + perp, tip], Stroke::new(w, color)));
     }
 }
 
@@ -158,6 +160,31 @@ fn fit(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
             [corner, vertical],
             Stroke::new(w, color),
         ));
+    }
+}
+
+/// 100% 缩放：矢量写出的「1:1」，表示原始像素一比一显示。
+fn actual_100(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size;
+    let w = stroke_of(s);
+    let top = center.y - 0.20 * s;
+    let bottom = center.y + 0.20 * s;
+    // 数字 1：一竖加左上斜杠。
+    let digit = |x: f32| {
+        painter.add(egui::Shape::line_segment(
+            [egui::pos2(x, top), egui::pos2(x, bottom)],
+            Stroke::new(w, color),
+        ));
+        painter.add(egui::Shape::line_segment(
+            [egui::pos2(x - 0.09 * s, top + 0.07 * s), egui::pos2(x, top)],
+            Stroke::new(w, color),
+        ));
+    };
+    digit(center.x - 0.17 * s);
+    digit(center.x + 0.17 * s);
+    // 冒号：上下两个点。
+    for dy in [-0.09 * s, 0.09 * s] {
+        painter.circle_filled(egui::pos2(center.x, center.y + dy), 0.028 * s, color);
     }
 }
 
@@ -189,7 +216,10 @@ fn edit(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
     let s = size;
     let w = stroke_of(s);
     // 笔身：从左下指向右上的矩形。
-    let dir = egui::vec2(0.7071, -0.7071);
+    let dir = egui::vec2(
+        std::f32::consts::FRAC_1_SQRT_2,
+        -std::f32::consts::FRAC_1_SQRT_2,
+    );
     let perp = egui::vec2(-dir.y, dir.x);
     let half_len = 0.30 * s;
     let half_w = 0.09 * s;
@@ -217,6 +247,31 @@ fn edit(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
         [head - perp * half_w, tip],
         egui::Stroke::new(w, color),
     ));
+}
+
+/// 颜色调整：三个交叠的半透明圆，像调色盘一样混色。
+fn color_mix(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size;
+    let radius = 0.19 * s;
+    let spots = [
+        (
+            egui::vec2(-0.15 * s, 0.11 * s),
+            Color32::from_rgba_unmultiplied(232, 74, 64, 150),
+        ),
+        (
+            egui::vec2(0.15 * s, 0.11 * s),
+            Color32::from_rgba_unmultiplied(74, 196, 96, 150),
+        ),
+        (
+            egui::vec2(0.0, -0.13 * s),
+            Color32::from_rgba_unmultiplied(74, 118, 232, 150),
+        ),
+    ];
+    for (offset, tint) in spots {
+        let at = center + offset;
+        painter.circle_filled(at, radius, tint);
+        painter.circle_stroke(at, radius, Stroke::new(stroke_of(s) * 0.8, color));
+    }
 }
 
 /// 注释：圆角画框内一支指向右上角的箭头。
@@ -305,4 +360,70 @@ fn close(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
         ],
         Stroke::new(w, color),
     ));
+}
+
+/// 播放：实心三角形。
+fn play(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size;
+    let half = 0.22 * s;
+    let points = vec![
+        egui::pos2(center.x - half * 0.8, center.y - half),
+        egui::pos2(center.x + half, center.y),
+        egui::pos2(center.x - half * 0.8, center.y + half),
+    ];
+    painter.add(egui::Shape::convex_polygon(
+        points,
+        color,
+        egui::Stroke::NONE,
+    ));
+}
+
+/// 暂停：两条竖条。
+fn pause(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size;
+    let half_h = 0.22 * s;
+    let half_w = 0.07 * s;
+    for dx in [-0.11 * s, 0.11 * s] {
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(center.x + dx - half_w, center.y - half_h),
+            egui::pos2(center.x + dx + half_w, center.y + half_h),
+        );
+        painter.rect_filled(bar, CornerRadius::same(1), color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 所有图标都要能画出来：绘制过程不应 panic。
+    #[test]
+    fn every_icon_paints_without_panic() {
+        let icons = [
+            Icon::Folder,
+            Icon::ChevronLeft,
+            Icon::ChevronRight,
+            Icon::ChevronUp,
+            Icon::ChevronDown,
+            Icon::Tile,
+            Icon::Fit,
+            Icon::Actual100,
+            Icon::Settings,
+            Icon::TextScan,
+            Icon::Edit,
+            Icon::ColorMix,
+            Icon::Annotate,
+            Icon::Close,
+            Icon::Play,
+            Icon::Pause,
+        ];
+        let ctx = egui::Context::default();
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter();
+            for icon in &icons {
+                icon.paint(painter, egui::pos2(20.0, 20.0), ICON_SIZE, Color32::WHITE);
+            }
+        });
+        output.drop_without_applying_deltas();
+    }
 }

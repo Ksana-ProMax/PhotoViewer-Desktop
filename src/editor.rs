@@ -1,4 +1,4 @@
-//! 图片编辑：缩放、翻转、旋转、黑白与亮度对比度。
+//! 图片编辑：缩放、翻转、旋转与色调调整。
 //!
 //! 编辑以「参数 + 原图」表达：参数描述全部变换，预览与写盘共用同一套变换，
 //! 因此屏幕上的结果与保存到磁盘的文件一致。
@@ -11,6 +11,8 @@ use image::DynamicImage;
 use image::ImageFormat;
 use image::RgbaImage;
 use image::imageops::{FilterType, flip_horizontal, flip_vertical, resize, rotate180, rotate270, rotate90};
+
+use crate::colormix::ColorMixer;
 
 
 /// 可选的缩放档位（百分比）。
@@ -30,12 +32,16 @@ pub struct EditState {
     pub flip_v: bool,
     /// 旋转角度（0/90/180/270）。
     pub rotate: u16,
-    /// 黑白化。
-    pub grayscale: bool,
+    /// 饱和度（-100~100）。
+    pub saturation: f32,
+    /// 自然饱和度（-100~100）。
+    pub natural_saturation: f32,
     /// 亮度（-100~100）。
     pub brightness: f32,
     /// 对比度（-100~100）。
     pub contrast: f32,
+    /// 颜色混合器：各颜色分区的色相、饱和度与明度调整。
+    pub color: ColorMixer,
 }
 
 impl EditState {
@@ -88,18 +94,20 @@ impl EditState {
         if self.flip_v {
             out = flip_vertical(&out);
         }
-        if self.grayscale {
-            to_grayscale(&mut out);
-        }
         adjust(&mut out, self.brightness, self.contrast);
+        adjust_saturation(&mut out, self.saturation, self.natural_saturation);
+        // 颜色混合放在最后：色调调整先定基调，再按颜色分区微调。
+        if !self.color.is_default() {
+            out = self.color.apply(&out);
+        }
         out
     }
 }
 
-/// 把图片写回原路径，按原文件格式编码。
+/// 把图片写到指定路径，按扩展名决定编码格式。
 ///
-/// 先写同目录的临时文件再替换，编码失败时原图保持完好。
-pub fn save_overwrite(path: &Path, img: &RgbaImage) -> Result<(), String> {
+/// 先写同目录的临时文件再替换，编码失败时目标文件保持完好。
+pub fn save_to(path: &Path, img: &RgbaImage) -> Result<(), String> {
     let format = ImageFormat::from_path(path).map_err(|err| format!("无法识别原图格式: {err}"))?;
     let temp = temp_path(path);
     let encoded = {
@@ -220,14 +228,34 @@ fn downscale(img: &RgbaImage, cap: u32) -> Option<RgbaImage> {
     Some(resize(img, width, height, FilterType::CatmullRom))
 }
 
-/// 黑白化：按亮度权重合成灰度，保留透明度。
-fn to_grayscale(img: &mut RgbaImage) {
+/// 饱和度与自然饱和度：绕亮度轴拉伸颜色，亮度保持不变。
+///
+/// 饱和度是线性拉伸；自然饱和度对接近灰色的像素作用更强、对已经鲜艳的像素作用更弱，
+/// 避免颜色被推得过艳。
+fn adjust_saturation(img: &mut RgbaImage, saturation: f32, natural: f32) {
+    let sat = saturation.clamp(-100.0, 100.0) / 100.0;
+    let nat = natural.clamp(-100.0, 100.0) / 100.0;
+    if sat.abs() < f32::EPSILON && nat.abs() < f32::EPSILON {
+        return;
+    }
     for pixel in img.pixels_mut() {
-        let luma = 0.299 * pixel.0[0] as f32 + 0.587 * pixel.0[1] as f32 + 0.114 * pixel.0[2] as f32;
-        let value = luma.round().clamp(0.0, 255.0) as u8;
-        pixel.0[0] = value;
-        pixel.0[1] = value;
-        pixel.0[2] = value;
+        let r = pixel.0[0] as f32;
+        let g = pixel.0[1] as f32;
+        let b = pixel.0[2] as f32;
+        let luma = 0.299 * r + 0.587 * g + 0.114 * b;
+        // 像素的鲜艳程度：0 为灰，1 为最鲜艳。
+        let chroma = ((r.max(g).max(b) - r.min(g).min(b)) / 255.0).clamp(0.0, 1.0);
+        // 自然饱和度：提鲜艳时灰调受益更多，减鲜艳时已鲜艳的像素受益更多。
+        let weight = if nat >= 0.0 {
+            1.0 - 0.6 * chroma
+        } else {
+            0.4 + 0.6 * chroma
+        };
+        let factor = (1.0 + sat) * (1.0 + nat * weight);
+        for channel in pixel.0.iter_mut().take(3) {
+            let value = luma + (*channel as f32 - luma) * factor;
+            *channel = value.round().clamp(0.0, 255.0) as u8;
+        }
     }
 }
 
@@ -320,14 +348,52 @@ mod tests {
     }
 
     #[test]
-    fn grayscale_makes_channels_equal() {
+    fn saturation_pushes_color_away_from_gray() {
+        let mut img = RgbaImage::new(1, 1);
+        img.put_pixel(0, 0, image::Rgba([150, 100, 100, 255]));
         let mut edit = EditState::default();
-        edit.grayscale = true;
+        edit.saturation = 100.0;
+        let out = edit.apply(&img);
+        let pixel = out.get_pixel(0, 0).0;
+        assert!(pixel[0] > 150, "饱和度提高后红色分量应变大: {pixel:?}");
+        assert!(pixel[1] < 100, "饱和度提高后绿色分量应变小: {pixel:?}");
+    }
+
+    #[test]
+    fn saturation_at_minus_hundred_turns_gray() {
+        let mut edit = EditState::default();
+        edit.saturation = -100.0;
         let out = edit.apply(&sample());
         let red = out.get_pixel(0, 0).0;
         assert_eq!(red[0], red[1]);
         assert_eq!(red[1], red[2]);
         assert_eq!(red[3], 255, "透明度应保留");
+    }
+
+    /// 自然饱和度对灰调的作用强于对鲜艳色的作用。
+    #[test]
+    fn natural_saturation_helps_muted_colors_more() {
+        // 灰调与偏鲜艳色各取一个，两者的原始彩度都远离裁切范围。
+        let muted = image::Rgba([150, 100, 100, 255]);
+        let vivid = image::Rgba([200, 120, 120, 255]);
+        let mut edit = EditState::default();
+        edit.natural_saturation = 100.0;
+
+        let gain = |color: image::Rgba<u8>| {
+            let mut img = RgbaImage::new(1, 1);
+            img.put_pixel(0, 0, color);
+            let out = edit.apply(&img).get_pixel(0, 0).0;
+            let before = (color.0[0] - color.0[1]) as f32;
+            let after = (out[0] - out[1]) as f32;
+            after / before
+        };
+        let muted_gain = gain(muted);
+        let vivid_gain = gain(vivid);
+        assert!(muted_gain > 1.0, "灰调应变得更鲜艳: {muted_gain}");
+        assert!(
+            muted_gain > vivid_gain,
+            "自然饱和度对灰调的作用应更大: {muted_gain} vs {vivid_gain}"
+        );
     }
 
     #[test]
@@ -353,7 +419,7 @@ mod tests {
         let path = dir.join("a.unknown");
         std::fs::write(&path, b"not an image").unwrap();
 
-        assert!(save_overwrite(&path, &RgbaImage::new(2, 2)).is_err());
+        assert!(save_to(&path, &RgbaImage::new(2, 2)).is_err());
         assert_eq!(
             std::fs::read(&path).unwrap(),
             b"not an image",
@@ -399,9 +465,9 @@ mod tests {
 
         let mut edit = EditState::default();
         edit.flip_h = true;
-        edit.grayscale = true;
+        edit.saturation = 50.0;
         let expected = edit.apply(&img);
-        save_overwrite(&path, &expected).unwrap();
+        save_to(&path, &expected).unwrap();
 
         let saved = image::open(&path).unwrap().to_rgba8();
         assert_eq!(saved.dimensions(), expected.dimensions());

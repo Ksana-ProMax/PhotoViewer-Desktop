@@ -3,6 +3,7 @@
 
 # 打包产物（由 tools/package.ps1 生成）
 photo-viewer-win64.zip
+photo-viewer-win64-*.zip
 
 # OCR 模型文件（运行时依赖，不入库）
 /models/

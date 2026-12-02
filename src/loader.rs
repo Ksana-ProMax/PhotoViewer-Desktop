@@ -373,7 +373,9 @@ fn is_downscale(src: &RgbaImage, px: [usize; 2]) -> bool {
 
 /// 缩放方式的名字，写进日志便于确认实际走了哪条路径。
 fn scale_filter_name(src: &RgbaImage, px: [usize; 2]) -> &'static str {
-    if is_downscale(src, px) {
+    if px[0] == src.width() as usize && px[1] == src.height() as usize {
+        "原图"
+    } else if is_downscale(src, px) {
         "盒式"
     } else {
         "CatmullRom"
@@ -383,6 +385,10 @@ fn scale_filter_name(src: &RgbaImage, px: [usize; 2]) -> &'static str {
 /// 缩放到目标像素：缩小时用盒式平均（不混叠且快得多），放大时保留 CatmullRom。
 fn scale_image(src: &RgbaImage, px: [usize; 2]) -> RgbaImage {
     let (width, height) = (px[0] as u32, px[1] as u32);
+    // 目标尺寸与原图一致：重采样不会改变任何像素，直接拷贝原图。
+    if width == src.width() && height == src.height() {
+        return src.clone();
+    }
     if is_downscale(src, px) {
         image::imageops::thumbnail(src, width, height)
     } else {
@@ -546,5 +552,15 @@ mod tests {
         let scaled = scale_image(&src, [10, 8]);
         assert_eq!((scaled.width(), scaled.height()), (10, 8));
         assert_eq!(scaled.get_pixel(0, 0).0, [10, 20, 30, 255]);
+    }
+
+    /// 目标尺寸与原图一致时直接用原图：像素不变，也不该再走重采样。
+    #[test]
+    fn scale_image_returns_source_when_size_matches() {
+        let src = image::RgbaImage::from_pixel(40, 30, image::Rgba([10, 20, 30, 255]));
+        let scaled = scale_image(&src, [40, 30]);
+        assert_eq!((scaled.width(), scaled.height()), (40, 30));
+        assert_eq!(scaled.get_pixel(0, 0).0, [10, 20, 30, 255]);
+        assert_eq!(scale_filter_name(&src, [40, 30]), "原图");
     }
 }

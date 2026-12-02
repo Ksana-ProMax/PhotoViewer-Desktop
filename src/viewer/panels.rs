@@ -1,0 +1,552 @@
+//! 浮动面板：设置、编辑图片、颜色调整、注释、换图确认与识别文字弹窗。
+
+use super::*;
+use super::widgets::*;
+
+use crate::colormix::{ColorMixer, HUE_RANGE};
+use crate::settings::BoxColor;
+
+impl PhotoViewer {
+    /// 设置面板：背景色、缓存张数、控制栏显隐、缩放步进与图片内边距。
+    pub(super) fn settings_window(&mut self, ctx: &egui::Context) -> Option<egui::Rect> {
+        if !self.settings_open {
+            return None;
+        }
+        let bg = self.settings.background;
+        let fg = bg.foreground();
+        let mut open = self.settings_open;
+        let mut close_clicked = false;
+        let old = self.settings;
+        let shown = egui::Window::new("设置")
+            .open(&mut open)
+            .resizable(false)
+            .movable(false)
+            .title_bar(false)
+            .frame(window_frame(ctx, bg))
+            // 固定在右下角，并避开底部控制栏。
+            .anchor(
+                egui::Align2::RIGHT_BOTTOM,
+                egui::vec2(-WINDOW_MARGIN, -(WINDOW_MARGIN + self.controls_height)),
+            )
+            .show(ctx, |ui| {
+                close_clicked = compact_title(ui, "设置", fg);
+                egui::Grid::new("settings_grid")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.label("背景色");
+                        egui::ComboBox::from_id_salt("background")
+                            .selected_text(self.settings.background.label())
+                            .show_ui(ui, |ui| {
+                                for option in Background::ALL {
+                                    let selected = option == self.settings.background;
+                                    if ui.selectable_label(selected, option.label()).clicked() {
+                                        self.settings.background = option;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("缓存张数");
+                        stepper(ui, &mut self.settings.cache_count, 0..=20, 1.0, "", fg);
+                        ui.end_row();
+
+                        ui.label("隐藏控制栏");
+                        ui.checkbox(&mut self.settings.hide_controls, "鼠标移到底部时显示");
+                        ui.end_row();
+
+                        ui.label("缩放步进");
+                        stepper(ui, &mut self.settings.zoom_step, 1.0..=100.0, 1.0, "%", fg);
+                        ui.end_row();
+
+                        ui.label("图片内边距");
+                        stepper(ui, &mut self.settings.padding, 0..=200, 1.0, "px", fg);
+                        ui.end_row();
+
+                        ui.label("OCR 框颜色");
+                        egui::ComboBox::from_id_salt("ocr_box_color")
+                            .selected_text(self.settings.ocr_box_color.label())
+                            .show_ui(ui, |ui| {
+                                for option in BoxColor::ALL {
+                                    let selected = option == self.settings.ocr_box_color;
+                                    if ui.selectable_label(selected, option.label()).clicked() {
+                                        self.settings.ocr_box_color = option;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("OCR 缓存张数");
+                        stepper(ui, &mut self.settings.ocr_cache_cap, 1..=500, 1.0, "", fg);
+                        ui.end_row();
+
+                        ui.label("自动保存编辑");
+                        ui.checkbox(&mut self.settings.auto_save_edit, "切换图片时保存未保存的编辑");
+                        ui.end_row();
+                    });
+            });
+        if close_clicked {
+            open = false;
+        }
+        self.settings_open = open;
+        if self.settings != old {
+            self.settings_dirty = true;
+            eprintln!("[settings] 变更: {old:?} -> {:?}", self.settings);
+        }
+        if self.settings.cache_count != old.cache_count {
+            eprintln!("[settings] cache_count -> {}", self.settings.cache_count);
+            self.apply_cache_settings();
+            self.prefetch_neighbors();
+        }
+        if self.settings.ocr_cache_cap != old.ocr_cache_cap {
+            eprintln!("[settings] ocr_cache_cap -> {}", self.settings.ocr_cache_cap);
+            self.ocr_cache.set_cap(self.settings.ocr_cache_cap);
+        }
+        shown.map(|inner| inner.response.rect)
+    }
+
+    /// 编辑面板：缩放、翻转、旋转与色调调整，底部为保存按钮。
+    pub(super) fn edit_window(&mut self, ctx: &egui::Context) {
+        if !self.edit_open {
+            return;
+        }
+        let bg = self.settings.background;
+        let fg = bg.foreground();
+        let mut open = self.edit_open;
+        let mut edit = self.edit;
+        let mut auto_save = self.settings.auto_save_edit;
+        let mut save = false;
+        let mut reset = false;
+        let mut close_clicked = false;
+        let has_image = self.source.is_some();
+
+        egui::Window::new("编辑图片")
+            .open(&mut open)
+            .resizable(false)
+            .movable(false)
+            .title_bar(false)
+            .frame(window_frame(ctx, bg))
+            // 固定在右下角，并避开底部控制栏。
+            .anchor(
+                egui::Align2::RIGHT_BOTTOM,
+                egui::vec2(-WINDOW_MARGIN, -(WINDOW_MARGIN + self.controls_height)),
+            )
+            .show(ctx, |ui| {
+                close_clicked = compact_title(ui, "编辑图片", fg);
+                ui.add_enabled_ui(has_image, |ui| {
+                // 抬头与选项同行：左列是项目名，右列是对应的选项。
+                egui::Grid::new("edit_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label("缩放");
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(edit.scale.is_none(), "原始").clicked() {
+                                edit.scale = None;
+                            }
+                            for pct in editor::SCALE_STEPS {
+                                if ui.selectable_label(edit.scale == Some(pct), format!("{pct}%"))
+                                    .clicked()
+                                {
+                                    edit.scale = Some(pct);
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("翻转");
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(edit.flip_h, "水平").clicked() {
+                                edit.flip_h = !edit.flip_h;
+                            }
+                            if ui.selectable_label(edit.flip_v, "垂直").clicked() {
+                                edit.flip_v = !edit.flip_v;
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("旋转");
+                        ui.horizontal(|ui| {
+                            for deg in [90u16, 180, 270] {
+                                if ui.button(format!("{deg}°")).clicked() {
+                                    edit.rotate = (edit.rotate + deg) % 360;
+                                }
+                            }
+                            ui.label(format!("当前 {}°", edit.rotate));
+                        });
+                        ui.end_row();
+
+                        ui.label("亮度");
+                        ui.add(
+                            egui::Slider::new(&mut edit.brightness, -100.0..=100.0).suffix("%"),
+                        );
+                        ui.end_row();
+
+                        ui.label("对比度");
+                        ui.add(egui::Slider::new(&mut edit.contrast, -100.0..=100.0).suffix("%"));
+                        ui.end_row();
+
+                        ui.label("饱和度");
+                        ui.add(
+                            egui::Slider::new(&mut edit.saturation, -100.0..=100.0).suffix("%"),
+                        );
+                        ui.end_row();
+
+                        ui.label("自然饱和度");
+                        ui.add(
+                            egui::Slider::new(&mut edit.natural_saturation, -100.0..=100.0)
+                                .suffix("%"),
+                        );
+                        ui.end_row();
+                    });
+                ui.checkbox(&mut auto_save, "切换图片时自动保存");
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("重置").clicked() {
+                        reset = true;
+                    }
+                    if ui.button("保存到原图").clicked() {
+                        save = true;
+                    }
+                });
+                });
+            });
+
+        if close_clicked {
+            open = false;
+        }
+        self.edit_open = open;
+        if auto_save != self.settings.auto_save_edit {
+            self.settings.auto_save_edit = auto_save;
+            self.settings_dirty = true;
+            eprintln!("[edit] 自动保存 -> {auto_save}");
+        }
+        if reset {
+            edit = EditState::default();
+        }
+        if edit != self.edit {
+            self.edit = edit;
+            // 修改立即生效：刷新预览并作废旧的识别结果。
+            self.refresh_preview();
+            self.clear_ocr();
+        }
+        if save {
+            self.save_edits();
+        }
+    }
+
+    /// 颜色调整面板：选择颜色分区后调节色相、饱和度与明度，底部为重置与保存。
+    pub(super) fn color_window(&mut self, ctx: &egui::Context) {
+        if !self.color_open {
+            return;
+        }
+        let bg = self.settings.background;
+        let fg = bg.foreground();
+        let mut open = self.color_open;
+        let mut edit = self.edit;
+        let mut band = self.color_band;
+        let mut reset = false;
+        let mut save = false;
+        let mut save_as = false;
+        let mut close_clicked = false;
+        let has_image = self.source.is_some();
+
+        egui::Window::new("颜色调整")
+            .open(&mut open)
+            .resizable(false)
+            .movable(false)
+            .title_bar(false)
+            .frame(window_frame(ctx, bg))
+            // 固定在右下角，并避开底部控制栏。
+            .anchor(
+                egui::Align2::RIGHT_BOTTOM,
+                egui::vec2(-WINDOW_MARGIN, -(WINDOW_MARGIN + self.controls_height)),
+            )
+            .show(ctx, |ui| {
+                close_clicked = compact_title(ui, "颜色调整", fg);
+                ui.add_enabled_ui(has_image, |ui| {
+                    // 第一排：颜色分区，点选切换正在调节的颜色。
+                    ui.horizontal(|ui| {
+                        for option in Band::ALL {
+                            if band_button(ui, option, band == option, fg) {
+                                band = option;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    // 第二到四排：当前分区的色相、饱和度与明度。
+                    let mut adjust = edit.color.get(band);
+                    ui.label(format!("{} 色相", band.label()));
+                    ui.add(
+                        egui::Slider::new(&mut adjust.hue, -HUE_RANGE..=HUE_RANGE).suffix("°"),
+                    );
+                    ui.label(format!("{} 饱和度", band.label()));
+                    ui.add(
+                        egui::Slider::new(&mut adjust.saturation, -100.0..=100.0).suffix("%"),
+                    );
+                    ui.label(format!("{} 明度", band.label()));
+                    ui.add(
+                        egui::Slider::new(&mut adjust.luminance, -100.0..=100.0).suffix("%"),
+                    );
+                    edit.color.set(band, adjust);
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("重置").clicked() {
+                        reset = true;
+                    }
+                    if ui.button("保存编辑").clicked() {
+                        save = true;
+                    }
+                    if ui.button("另存为编辑").clicked() {
+                        save_as = true;
+                    }
+                });
+            });
+
+        if close_clicked {
+            open = false;
+        }
+        self.color_open = open;
+        self.color_band = band;
+        if reset {
+            // 重置只清颜色调整，编辑窗口里的亮度对比度等保持不变。
+            edit.color = ColorMixer::default();
+            eprintln!("[color] 重置颜色调整");
+        }
+        if edit != self.edit {
+            self.edit = edit;
+            // 修改立即生效：刷新预览并作废旧的识别结果。
+            self.refresh_preview();
+            self.clear_ocr();
+        }
+        if save {
+            self.save_edits();
+        }
+        if save_as {
+            self.save_color_copy();
+        }
+    }
+
+    /// 注释面板：形状、颜色、粗细与保存操作，样式与编辑图片窗口一致。
+    pub(super) fn annotation_window(&mut self, ctx: &egui::Context) {
+        if !self.anno_open {
+            return;
+        }
+        let bg = self.settings.background;
+        let fg = bg.foreground();
+        let mut open = self.anno_open;
+        let mut shape = self.anno_shape;
+        let mut color = self.anno_color;
+        let mut width = self.anno_width;
+        let mut auto_save = self.settings.auto_save_annotation;
+        let mut clear = false;
+        let mut save = false;
+        let mut close_clicked = false;
+
+        egui::Window::new("注释")
+            .open(&mut open)
+            .resizable(false)
+            .movable(false)
+            .title_bar(false)
+            .frame(window_frame(ctx, bg))
+            // 固定在右下角，并避开底部控制栏。
+            .anchor(
+                egui::Align2::RIGHT_BOTTOM,
+                egui::vec2(-WINDOW_MARGIN, -(WINDOW_MARGIN + self.controls_height)),
+            )
+            .show(ctx, |ui| {
+                close_clicked = compact_title(ui, "注释", fg);
+                let has_image = self.source.is_some();
+                ui.add_enabled_ui(has_image, |ui| {
+                    // 形状：点一下即进入该形状的注释模式。
+                    ui.horizontal(|ui| {
+                        for option in annotation::Shape::ALL {
+                            if ui.selectable_label(shape == Some(option), option.label()).clicked() {
+                                shape = Some(option);
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        for option in annotation::Color::ALL {
+                            if color_swatch(ui, option, color == option, fg) {
+                                color = option;
+                            }
+                        }
+                    });
+                    ui.label("线条粗细");
+                    ui.add(egui::Slider::new(&mut width, 0.1..=10.0).suffix("%"));
+                    ui.checkbox(&mut auto_save, "切换图片时自动保存");
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("清空注释").clicked() {
+                            clear = true;
+                        }
+                        if ui.button("保存到原图").clicked() {
+                            save = true;
+                        }
+                    });
+                });
+            });
+
+        if close_clicked {
+            open = false;
+        }
+        self.anno_open = open;
+        self.anno_shape = shape;
+        self.anno_color = color;
+        self.anno_width = width;
+        // 窗口收起即结束注释模式，避免残留的形状等待下一次落笔。
+        if !self.anno_open {
+            self.anno_shape = None;
+        }
+        if auto_save != self.settings.auto_save_annotation {
+            self.settings.auto_save_annotation = auto_save;
+            self.settings_dirty = true;
+            eprintln!("[anno] 自动保存 -> {auto_save}");
+        }
+        if clear {
+            self.clear_annotations();
+            self.status = Some("已清空注释".to_string());
+        }
+        if save {
+            self.save_annotations();
+        }
+    }
+
+    /// 换图确认框：提示注释会被清空，由用户决定是否继续换图。
+    pub(super) fn switch_confirm(&mut self, ctx: &egui::Context) {
+        if self.pending_switch.is_none() {
+            return;
+        }
+        let bg = self.settings.background;
+        let mut cancel = false;
+        let mut confirm = false;
+        let response = egui::Modal::new(egui::Id::unique("anno_switch_confirm"))
+            .frame(window_frame(ctx, bg))
+            .show(ctx, |ui| {
+                ui.label("切换图片会清空当前图片的注释");
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
+                    if ui.button("确定").clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+        if cancel {
+            self.pending_switch = None;
+            eprintln!("[anno] 取消换图，保留当前图片的注释");
+            return;
+        }
+        if confirm {
+            let intent = self.pending_switch.take();
+            // 注释先清空，再次换图不会重复弹框。
+            self.clear_annotations();
+            match intent {
+                Some(SwitchIntent::Step(delta)) => {
+                    self.step(delta);
+                }
+                Some(SwitchIntent::Open(path)) => self.open(&path),
+                None => {}
+            }
+            return;
+        }
+        // 点背景或按 Esc 关闭：等同取消。
+        if response.should_close() {
+            self.pending_switch = None;
+            eprintln!("[anno] 关闭确认框，取消换图");
+        }
+    }
+
+    /// 右上角文本弹窗：显示选中文本框的内容，并提供复制按钮。
+    pub(super) fn ocr_popup(&mut self, ctx: &egui::Context) {
+        if !self.ocr_popup_open {
+            return;
+        }
+        let Some(index) = self.ocr_selected else {
+            self.ocr_popup_open = false;
+            return;
+        };
+        let Some(item) = self.ocr_boxes.get(index) else {
+            self.ocr_popup_open = false;
+            return;
+        };
+        let text = item.text.clone();
+        let score = item.score;
+        let bg = self.settings.background;
+        let fg = bg.foreground();
+        let mut open = true;
+        let mut copy = false;
+        let mut close_clicked = false;
+        // 弹窗内可编辑副本，允许手动选中复制。
+        let mut editable = text.clone();
+        egui::Window::new("识别文字")
+            .open(&mut open)
+            .resizable(false)
+            .movable(false)
+            .title_bar(false)
+            .frame(window_frame(ctx, bg))
+            .anchor(
+                egui::Align2::RIGHT_TOP,
+                egui::vec2(-WINDOW_MARGIN, WINDOW_MARGIN),
+            )
+            .show(ctx, |ui| {
+                close_clicked = compact_title(ui, "识别文字", fg);
+                ui.label(format!("置信度 {:.1}%", score * 100.0));
+                ui.separator();
+                if text.is_empty() {
+                    ui.label("（未识别到文字）");
+                } else {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut editable)
+                            .desired_width(280.0)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                }
+                ui.separator();
+                if ui.button("复制").clicked() {
+                    copy = true;
+                }
+            });
+        if copy {
+            ctx.copy_text(text);
+            self.status = Some("已复制到剪贴板".to_string());
+        }
+        if close_clicked {
+            open = false;
+        }
+        self.ocr_popup_open = open;
+    }
+}
+
+/// 颜色分区按钮：上方是色块，下方是名称，选中时色块加一圈描边。
+fn band_button(
+    ui: &mut egui::Ui,
+    band: Band,
+    selected: bool,
+    fg: egui::Color32,
+) -> bool {
+    const WIDTH: f32 = 48.0;
+    const HEIGHT: f32 = 40.0;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(WIDTH, HEIGHT), egui::Sense::click());
+    let center = rect.center();
+    let swatch = center - egui::vec2(0.0, 7.0);
+    let [r, g, b] = band.swatch();
+    ui.painter()
+        .circle_filled(swatch, 8.0, egui::Color32::from_rgb(r, g, b));
+    if selected {
+        ui.painter()
+            .circle_stroke(swatch, 10.0, egui::Stroke::new(1.5, fg));
+    }
+    ui.painter().text(
+        center + egui::vec2(0.0, 11.0),
+        egui::Align2::CENTER_CENTER,
+        band.label(),
+        egui::FontId::proportional(11.0),
+        fg,
+    );
+    response.on_hover_text(band.label()).clicked()
+}

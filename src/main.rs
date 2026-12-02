@@ -8,6 +8,7 @@
 mod perf;
 
 mod annotation;
+mod colormix;
 mod console;
 mod editor;
 mod gallery;
@@ -18,6 +19,7 @@ mod ocr;
 mod ocr_cache;
 mod ocr_worker;
 mod settings;
+mod video;
 mod viewer;
 
 #[cfg(test)]
@@ -26,6 +28,23 @@ mod ocr_e2e_test;
 use std::path::PathBuf;
 
 use eframe::egui;
+
+/// 渲染后端配置：默认只启用 DX12。
+///
+/// wgpu 默认同时初始化 DX12、Vulkan、GLES 三个后端，等于把三套显卡驱动
+/// 全部拉起来（实测多加载约 85MB 的驱动代码），冷启动时要多花几百毫秒。
+/// DX12 是 Windows 原生路径，驱动最稳，也最省。
+///
+/// 换后端不用改代码：环境变量 `WGPU_BACKEND=vulkan` 切 Vulkan，
+/// `WGPU_POWER_PREF=low`（核显）或 `=high`（独显）指定用哪块显卡。
+fn wgpu_options() -> eframe::WgpuConfiguration {
+    let mut options = eframe::WgpuConfiguration::default();
+    let backends = eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::DX12);
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        setup.instance_descriptor.backends = backends;
+    }
+    options
+}
 
 fn main() -> eframe::Result<()> {
     // 计时起点：必须早于其它初始化，才能量出真实的启动耗时。
@@ -47,10 +66,25 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1100.0, 760.0])
             .with_min_inner_size([360.0, 260.0])
             .with_icon(icon),
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
     let initial = std::env::args().nth(1).map(PathBuf::from);
     perf_log!("窗口选项就绪");
+
+    // 首图在窗口初始化之前就交给后台解码：读盘与驱动初始化并行，
+    // 冷启动时这两段是最耗时的，并行能省下一整段等待。
+    let loader = loader::Loader::spawn();
+    let preloaded = initial
+        .as_ref()
+        .filter(|path| !video::is_video_path(path))
+        .map(|path| {
+            // 令牌与 PhotoViewer 首次加载一致（都是 1），结果回来才不会被当成过期丢弃。
+            let started = std::time::Instant::now();
+            loader.load(1, 1, path.clone());
+            perf_log!("首图已提交后台解码");
+            (path.clone(), started)
+        });
 
     eframe::run_native(
         "Photo Viewer",
@@ -58,11 +92,16 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             // 窗口此时已经创建，uptime 即为「进程启动 → 窗口就绪」的耗时。
             perf_log!("窗口创建完成");
-            let mut app = viewer::PhotoViewer::new();
+            let mut app = viewer::PhotoViewer::new_with_loader(loader);
             perf_log!("应用实例创建完成");
             app.load_settings(cc.storage);
             if let Some(path) = initial {
-                // 只登记路径：目录扫描与解码都在后台，窗口先画出来。
+                // 标记首图已在解码中：打开时不再重复提交。
+                if let Some((preload_path, started)) = preloaded
+                    && preload_path == path
+                {
+                    app.set_preload(path.clone(), started);
+                }
                 app.open(&path);
                 perf_log!("初始图片已登记，后台加载中");
             }
