@@ -71,10 +71,7 @@ impl OcrEngine {
             }
         }
 
-        let env = ort::init()
-            .with_name("photo-viewer-ocr")
-            .build()
-            .map_err(|e| format!("初始化 ONNX Runtime 失败：{e}"))?;
+        let env = crate::ort_env::shared()?.clone();
         let det = Session::builder(&env)
             .map_err(|e| format!("创建检测会话失败：{e}"))?
             .commit_from_file(&det_path)

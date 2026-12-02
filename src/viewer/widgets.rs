@@ -100,6 +100,30 @@ pub(super) fn color_swatch(
     response.on_hover_text(color.label()).clicked()
 }
 
+/// 空心圆：表示「不填充」，选中时外加一圈描边。
+pub(super) fn no_fill_swatch(ui: &mut egui::Ui, selected: bool, fg: egui::Color32) -> bool {
+    const SIZE: f32 = 18.0;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(SIZE, SIZE), egui::Sense::click());
+    let center = rect.center();
+    let radius = SIZE * 0.5 - 2.0;
+    ui.painter().circle_stroke(center, radius, egui::Stroke::new(1.5, fg));
+    if selected {
+        ui.painter()
+            .circle_stroke(center, radius + 1.5, egui::Stroke::new(2.5, fg));
+    }
+    response.on_hover_text("不填充").clicked()
+}
+
+/// 形状对应的图标。
+pub(super) fn shape_icon(shape: annotation::Shape) -> Icon {
+    match shape {
+        annotation::Shape::Rect => Icon::ShapeRect,
+        annotation::Shape::Ellipse => Icon::ShapeEllipse,
+        annotation::Shape::Line => Icon::ShapeLine,
+        annotation::Shape::Arrow => Icon::ShapeArrow,
+    }
+}
+
 /// 屏幕坐标转图片内的归一化坐标（0~1，原点在左上角）。
 pub(super) fn normalized_point(pos: egui::Pos2, rect: egui::Rect) -> egui::Vec2 {
     if rect.width() <= 0.0 || rect.height() <= 0.0 {

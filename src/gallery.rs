@@ -28,7 +28,10 @@ pub fn list_images(dir: &Path) -> Vec<PathBuf> {
 fn is_image(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+        .is_some_and(|ext| {
+            let ext = ext.to_ascii_lowercase();
+            EXTENSIONS.contains(&ext.as_str()) || crate::raw::RAW_EXTENSIONS.contains(&ext.as_str())
+        })
 }
 
 fn file_name(path: &Path) -> String {
@@ -127,6 +130,25 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["a2.png", "a10.png", "b.png", "c.JPEG"]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 相机 RAW 也在浏览范围内，扩展名大小写不敏感。
+    #[test]
+    fn list_images_includes_camera_raw() {
+        let dir = std::env::temp_dir().join("photo-viewer-gallery-raw-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.ARW", "b.nef", "c.png"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+
+        let files = list_images(&dir);
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["a.ARW", "b.nef", "c.png"]);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

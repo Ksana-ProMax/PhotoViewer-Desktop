@@ -4,7 +4,43 @@ use super::*;
 
 use crate::icons::{self, Icon};
 
+/// 控制栏主排的高度（点）：图标按钮比图标多 6 点的点击余量。
+const MAIN_ROW_HEIGHT: f32 = icons::ICON_SIZE + 6.0;
+/// 控制栏边框的上下内边距合计（点）。
+const FRAME_MARGIN_V: f32 = 12.0;
+
 impl PhotoViewer {
+    /// 控制栏面板应占的高度（含边框内边距）。
+    ///
+    /// egui 的面板按上一帧的尺寸排版，展开或收起的那一帧会先按旧高度排一次，
+    /// 主排因此会跳一下再弹回来。这里按当前状态直接给出准确高度，
+    /// 主排始终贴着窗口底边，不会错位。
+    pub(super) fn controls_panel_height(&self, spacing_y: f32) -> f32 {
+        MAIN_ROW_HEIGHT
+            + if self.controls_expanded {
+                SECOND_ROW_HEIGHT + spacing_y
+            } else {
+                0.0
+            }
+            + FRAME_MARGIN_V
+    }
+
+    /// 底部控制栏面板：高度按当前状态给出，展开收起时内容不会错位。
+    pub(super) fn controls_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        background: egui::Color32,
+    ) -> egui::InnerResponse<()> {
+        egui::Panel::bottom("controls")
+            .exact_size(self.controls_panel_height(ui.spacing().item_spacing.y))
+            .frame(
+                egui::Frame::new()
+                    .fill(background)
+                    .inner_margin(egui::Margin::symmetric(8, 6)),
+            )
+            .show(ui, |ui| self.controls(ui))
+    }
+
     /// 底部控制栏：主排放常用按钮，第二排放不常用的冷门功能。
     pub(super) fn controls(&mut self, ui: &mut egui::Ui) {
         if self.controls_expanded {
@@ -27,13 +63,17 @@ impl PhotoViewer {
         self.main_row(ui);
     }
 
-    /// 控制栏第二排：预留给冷门功能，目前没有可用项。
+    /// 控制栏第二排：预留给冷门功能，目前只有查看信息。
     pub(super) fn secondary_row(&mut self, ui: &mut egui::Ui) {
-        // 固定高度：展开后控制栏明显变成两行，给后续冷门功能留好位置。
-        let _ = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), SECOND_ROW_HEIGHT),
-            egui::Sense::hover(),
-        );
+        let fg = self.settings.background.foreground();
+        // 固定高度：展开后控制栏明显变成两行，给冷门功能留好位置。
+        ui.horizontal(|ui| {
+            let response = icons::button(ui, Icon::Info, icons::ICON_SIZE, fg, true)
+                .on_hover_text("查看信息");
+            if response.clicked() {
+                self.toggle_info_window();
+            }
+        });
     }
 
     /// 控制栏主排：展开按钮、图标按钮与当前图片信息。
@@ -258,6 +298,7 @@ impl PhotoViewer {
                     "3gp", "ogv", "mts", "m2ts", "vob", "asf", "rmvb", "divx",
                 ],
             )
+            .add_filter("相机 RAW", crate::raw::RAW_EXTENSIONS)
             .pick_file();
         if let Some(path) = picked {
             self.open(&path);

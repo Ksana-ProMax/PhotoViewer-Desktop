@@ -4,6 +4,7 @@ use super::*;
 use super::widgets::*;
 
 use crate::colormix::Adjust;
+use eframe::Storage as _;
 
 #[test]
 fn annotation_is_drawn_at_the_click_position() {
@@ -855,12 +856,14 @@ fn control_bar_height_is_measured() {
     );
 }
 
-/// 跑一帧控制栏，返回控制栏矩形、文字位置与首个矢量图标的中心。
+/// 跑一帧控制栏，返回控制栏矩形、文字位置与首个矢量图标的矩形。
+///
+/// 帧结构与应用一致：底部控制栏面板 + 居中面板。
 fn control_bar_ctx(
     app: &mut PhotoViewer,
     ctx: &egui::Context,
     events: Vec<egui::Event>,
-) -> (egui::Rect, Vec<(String, egui::Pos2)>, Option<egui::Pos2>) {
+) -> (egui::Rect, Vec<(String, egui::Pos2)>, Option<egui::Rect>) {
     let input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -870,19 +873,9 @@ fn control_bar_ctx(
         ..Default::default()
     };
     let mut rect = egui::Rect::ZERO;
-    let output = ctx.run_pass(input, |ctx| {
-        rect = ctx
-            .root_ui(|ui| {
-                egui::Panel::bottom("controls")
-                    .frame(
-                        egui::Frame::new()
-                            .fill(egui::Color32::WHITE)
-                            .inner_margin(egui::Margin::symmetric(8, 6)),
-                    )
-                    .show(ui, |ui| app.controls(ui))
-            })
-            .response
-            .rect;
+    let output = ctx.run_ui(input, |ui| {
+        rect = app.controls_panel(ui, egui::Color32::WHITE).response.rect;
+        egui::CentralPanel::default().show(ui, |_| {});
     });
     let mut texts = Vec::new();
     // 展开按钮的图标是控制栏里第一个画出来的折线（矢量路径）。
@@ -901,7 +894,7 @@ fn control_bar_ctx(
                         bounds.extend_with(*point);
                     }
                 }
-                icon = Some(bounds.center());
+                icon = Some(bounds);
             }
             _ => {}
         }
@@ -910,18 +903,65 @@ fn control_bar_ctx(
     (rect, texts, icon)
 }
 
-/// 跑几帧控制栏让布局稳定，再返回矩形、文字位置与首个矢量图标的中心。
-///
-/// 底部面板的位置依赖上一帧的面板高度，展开或收起后要几帧才稳定，
-/// 否则按下时按钮还在上一帧的位置，点击会落空。
+/// 跑几帧控制栏让布局稳定，再返回矩形、文字位置与首个矢量图标的矩形。
 fn control_bar_stable(
     app: &mut PhotoViewer,
     ctx: &egui::Context,
-) -> (egui::Rect, Vec<(String, egui::Pos2)>, Option<egui::Pos2>) {
-    for _ in 0..3 {
+) -> (egui::Rect, Vec<(String, egui::Pos2)>, Option<egui::Rect>) {
+    for _ in 0..2 {
         control_bar_ctx(app, ctx, Vec::new());
     }
     control_bar_ctx(app, ctx, Vec::new())
+}
+
+/// 控制栏里缩放比例文字的纵坐标，用来判断主排的位置。
+fn zoom_label_y(texts: &[(String, egui::Pos2)]) -> f32 {
+    texts
+        .iter()
+        .find(|(text, _)| text == "100%")
+        .map(|(_, pos)| pos.y)
+        .expect("控制栏应显示缩放比例")
+}
+
+/// 展开或收起时主排不能移动：面板若按上一帧的高度排版，按钮会先跳一下再弹回来。
+#[test]
+fn control_bar_main_row_stays_put_when_toggling() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(egui::FontDefinitions::empty());
+    let mut app = PhotoViewer::new();
+
+    let (collapsed_rect, collapsed_texts, _) = control_bar_stable(&mut app, &ctx);
+    let collapsed_y = zoom_label_y(&collapsed_texts);
+
+    // 展开：面板变高，主排仍贴在窗口底边。
+    app.controls_expanded = true;
+    let (expanded_rect, expanded_texts, expanded_icon) = control_bar_stable(&mut app, &ctx);
+    let expanded_y = zoom_label_y(&expanded_texts);
+    assert!(
+        (collapsed_y - expanded_y).abs() < 0.5,
+        "展开后主排不应移动：{collapsed_y} -> {expanded_y}"
+    );
+    // 面板按固定高度排版，主排不能被裁掉。
+    let icon = expanded_icon.expect("控制栏应画出图标按钮");
+    assert!(
+        icon.bottom() <= expanded_rect.bottom() + 0.5,
+        "展开后图标应完整落在控制栏内：{icon:?} vs {expanded_rect:?}"
+    );
+
+    // 收回：同样不能移动。
+    app.controls_expanded = false;
+    let (_, collapsed_again, _) = control_bar_stable(&mut app, &ctx);
+    let collapsed_again_y = zoom_label_y(&collapsed_again);
+    assert!(
+        (collapsed_y - collapsed_again_y).abs() < 0.5,
+        "收回后主排不应移动：{collapsed_y} -> {collapsed_again_y}"
+    );
+    assert!(
+        collapsed_rect.height() < expanded_rect.height(),
+        "展开后的控制栏应更高：{:?} vs {:?}",
+        collapsed_rect.height(),
+        expanded_rect.height()
+    );
 }
 
 /// 控制栏可展开成两行：点击最左侧的图标按钮切换，主排始终在下半部分。
@@ -933,7 +973,9 @@ fn control_bar_toggles_between_one_and_two_rows() {
 
     let (collapsed_rect, collapsed_texts, collapsed_icon) = control_bar_stable(&mut app, &ctx);
     assert!(!app.controls_expanded, "初始应为一行");
-    let icon = collapsed_icon.expect("控制栏应画出图标按钮");
+    let icon = collapsed_icon
+        .expect("控制栏应画出图标按钮")
+        .center();
     // 按钮用图标表示，不再显示文字。
     assert!(
         !collapsed_texts.iter().any(|(text, _)| text == "弹出" || text == "收回"),
@@ -976,7 +1018,9 @@ fn control_bar_toggles_between_one_and_two_rows() {
     );
 
     // 再点一次收回，控制栏恢复一行。
-    let icon = expanded_icon.expect("控制栏应画出图标按钮");
+    let icon = expanded_icon
+        .expect("控制栏应画出图标按钮")
+        .center();
     control_bar_ctx(&mut app, &ctx, vec![pointer_button(icon, true)]);
     control_bar_ctx(&mut app, &ctx, vec![pointer_button(icon, false)]);
     assert!(!app.controls_expanded, "再次点击应收回第二排");
@@ -1299,10 +1343,175 @@ fn save_edits_overwrites_original_file() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// RAW 原文件不能重新编码：保存结果落到同目录的 PNG 副本，原文件保持原样。
+#[test]
+fn saving_raw_writes_png_copy_and_keeps_original() {
+    let dir = std::env::temp_dir().join("photo-viewer-raw-save-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let raw = dir.join("a.arw");
+    std::fs::write(&raw, b"fake raw").unwrap();
+
+    let mut app = PhotoViewer::new();
+    app.current_path = Some(raw.clone());
+    app.source = Some(Arc::new(image::RgbaImage::new(8, 4)));
+    app.content_size = [8, 4];
+    app.edit.scale = Some(50);
+    app.save_edits();
+
+    assert_eq!(
+        std::fs::read(&raw).unwrap(),
+        b"fake raw",
+        "RAW 原文件不应被改写"
+    );
+    let copy = dir.join("a_edited.png");
+    assert!(copy.exists(), "RAW 的保存结果应写到 PNG 副本");
+    let saved = image::open(&copy).unwrap().to_rgba8();
+    assert_eq!((saved.width(), saved.height()), (4, 2));
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 编辑窗口的测试环境：同一个 Context 里先跑帧定位按钮，再点击。
+struct EditWindowUi {
+    ctx: egui::Context,
+    input: egui::RawInput,
+}
+
+impl EditWindowUi {
+    fn new() -> Self {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        Self {
+            ctx,
+            input: egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 800.0),
+                )),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// 跑一帧编辑窗口，返回这一帧里各按钮文字的位置。
+    fn frame(&mut self, app: &mut PhotoViewer) -> Vec<(String, egui::Pos2)> {
+        let output = self
+            .ctx
+            .run_pass(self.input.clone(), |ctx| app.edit_window(ctx));
+        let buttons = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some((text.galley.job.text.clone(), text.pos)),
+                _ => None,
+            })
+            .collect();
+        output.drop_without_applying_deltas();
+        buttons
+    }
+
+    /// 定位按钮位置：多跑几帧，按钮位置要稳定，点击也靠上一帧登记的矩形命中。
+    fn find(&mut self, app: &mut PhotoViewer, label: &str) -> egui::Pos2 {
+        let mut pos = None;
+        for _ in 0..3 {
+            pos = self
+                .frame(app)
+                .into_iter()
+                .find(|(text, _)| text == label)
+                .map(|(_, pos)| pos);
+        }
+        pos.unwrap_or_else(|| panic!("编辑窗口应有 {label} 按钮"))
+    }
+
+    /// 点击指定按钮。
+    fn click(&mut self, app: &mut PhotoViewer, label: &str) {
+        let pos = self.find(app, label);
+        self.input.events.clear();
+        self.input.events.push(pointer_button(pos, true));
+        self.input.events.push(pointer_button(pos, false));
+        self.frame(app);
+    }
+}
+
+/// RAW 图片：编辑窗口的「保存到原图」是禁用的，点它不会写任何文件。
+#[test]
+fn raw_edit_window_disables_save_to_original() {
+    let dir = std::env::temp_dir().join("photo-viewer-raw-edit-window-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let raw = dir.join("a.arw");
+    std::fs::write(&raw, b"fake raw").unwrap();
+
+    let mut app = PhotoViewer::new();
+    app.current_path = Some(raw.clone());
+    app.source = Some(Arc::new(image::RgbaImage::new(8, 4)));
+    app.content_size = [8, 4];
+    app.edit_open = true;
+    app.edit.scale = Some(50);
+
+    let mut ui = EditWindowUi::new();
+    ui.click(&mut app, "保存到原图");
+
+    assert!(
+        !dir.join("a_edited.png").exists(),
+        "RAW 下禁用的按钮不应写出副本"
+    );
+    assert!(
+        app.edit.is_modified(),
+        "禁用的按钮不应清掉待保存的编辑"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 对照组：普通图片的「保存到原图」仍可点，点击后原图被改写。
+#[test]
+fn normal_edit_window_keeps_save_to_original_clickable() {
+    let dir = edit_fixture("photo-viewer-edit-window-click-test");
+    let mut app = opened_app(&dir);
+    app.edit_open = true;
+    app.edit.scale = Some(50);
+
+    let mut ui = EditWindowUi::new();
+    ui.click(&mut app, "保存到原图");
+
+    let saved = image::open(dir.join("a.png")).unwrap().to_rgba8();
+    assert_eq!(
+        (saved.width(), saved.height()),
+        (4, 2),
+        "普通图片点击保存到原图应改写原文件"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 编辑窗口新增的「保存为副本」：写出同目录副本，原文件不动。
+#[test]
+fn edit_window_saves_copy_without_touching_original() {
+    let dir = edit_fixture("photo-viewer-edit-copy-button-test");
+    let mut app = opened_app(&dir);
+    app.edit_open = true;
+    app.edit.scale = Some(50);
+
+    let mut ui = EditWindowUi::new();
+    ui.click(&mut app, "保存为副本");
+
+    let copy = dir.join("a_edited.png");
+    assert!(copy.exists(), "应生成副本 {}", copy.display());
+    let saved = image::open(&copy).unwrap().to_rgba8();
+    assert_eq!((saved.width(), saved.height()), (4, 2));
+    let original = image::open(dir.join("a.png")).unwrap().to_rgba8();
+    assert_eq!(
+        (original.width(), original.height()),
+        (8, 4),
+        "保存为副本不应改写原图"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// 自动保存关闭时，换图会放弃编辑，原图保持不变。
 #[test]
-fn switching_discards_edits_when_auto_save_is_off() {
-    let dir = edit_fixture("photo-viewer-edit-discard-test");
+fn switching_discards_edits_when_auto_save_is_off() {    let dir = edit_fixture("photo-viewer-edit-discard-test");
     let mut app = opened_app(&dir);
     app.settings.auto_save_edit = false;
     app.edit.scale = Some(50);
@@ -1362,6 +1571,8 @@ fn sample_annotation() -> annotation::Annotation {
     annotation::Annotation {
         shape: annotation::Shape::Rect,
         color: annotation::Color::Red,
+        fill: None,
+        opacity: 1.0,
         width_pct: 50.0,
         start: egui::Vec2::new(0.0, 0.0),
         end: egui::Vec2::new(0.5, 0.5),
@@ -1408,7 +1619,6 @@ fn saving_without_annotations_reports_nothing_to_save() {
 fn switching_with_unsaved_annotations_is_deferred() {
     let dir = anno_fixture("photo-viewer-anno-defer-test");
     let mut app = opened_anno_app(&dir);
-    app.settings.auto_save_annotation = false;
     app.annotations.push(sample_annotation());
 
     app.step(1);
@@ -1419,22 +1629,270 @@ fn switching_with_unsaved_annotations_is_deferred() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// 自动保存开启时，换图前把注释写回原图再切换。
+/// 注释窗口：粗细与透明度的标签各自与滑块同行。
 #[test]
-fn switching_auto_saves_annotations_when_enabled() {
-    let dir = anno_fixture("photo-viewer-anno-autosave-test");
+fn annotation_window_puts_sliders_on_their_label_row() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(egui::FontDefinitions::empty());
+    let mut app = PhotoViewer::new();
+    app.anno_open = true;
+    app.source = Some(Arc::new(image::RgbaImage::new(4, 4)));
+
+    let mut texts: Vec<(String, egui::Pos2)> = Vec::new();
+    for _ in 0..3 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_pass(input, |ctx| app.annotation_window(ctx));
+        texts.clear();
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                texts.push((text.galley.job.text.clone(), text.pos));
+            }
+        }
+        output.drop_without_applying_deltas();
+    }
+
+    let row = |label: &str| -> f32 {
+        texts
+            .iter()
+            .find(|(text, _)| text == label)
+            .map(|(_, pos)| pos.y)
+            .unwrap_or_else(|| panic!("注释窗口应显示 {label}"))
+    };
+    // 滑块上的数值与标签基线相差不到半行，说明两者同行。
+    let value = |label: &str| -> f32 {
+        texts
+            .iter()
+            .find(|(text, _)| text == label)
+            .map(|(_, pos)| pos.y)
+            .unwrap_or_else(|| panic!("注释窗口应显示滑块数值 {label}"))
+    };
+    assert!(
+        (row("线条粗细") - value("1.0")).abs() < 8.0,
+        "线条粗细标签应与滑块同行：{} vs {}",
+        row("线条粗细"),
+        value("1.0")
+    );
+    assert!(
+        (row("透明度") - value("100.0")).abs() < 8.0,
+        "透明度标签应与滑块同行：{} vs {}",
+        row("透明度"),
+        value("100.0")
+    );
+    // 粗细与透明度是两行，互不挤在同一行。
+    assert!(
+        (row("线条粗细") - row("透明度")).abs() > 10.0,
+        "线条粗细与透明度应分成两行"
+    );
+}
+
+/// 注释窗口：形状用图标表示，各行都有对应的标签。
+#[test]
+fn annotation_window_uses_shape_icons_and_labels() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(egui::FontDefinitions::empty());
+    let mut app = PhotoViewer::new();
+    app.anno_open = true;
+    app.source = Some(Arc::new(image::RgbaImage::new(4, 4)));
+
+    let mut texts: Vec<String> = Vec::new();
+    for _ in 0..3 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_pass(input, |ctx| app.annotation_window(ctx));
+        texts.clear();
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                texts.push(text.galley.job.text.clone());
+            }
+        }
+        output.drop_without_applying_deltas();
+    }
+
+    for label in ["绘制形状", "线条颜色", "填充色", "线条粗细", "透明度"] {
+        assert!(
+            texts.iter().any(|text| text == label),
+            "注释窗口应显示 {label} 标签，实际有 {texts:?}"
+        );
+    }
+    // 形状以图标呈现，不再用文字按钮。
+    for name in ["矩形", "椭圆形", "直线", "箭头"] {
+        assert!(
+            !texts.iter().any(|text| text == name),
+            "形状应显示为图标，不应出现文字 {name}，实际有 {texts:?}"
+        );
+    }
+    // 底部按钮：清空与保存为副本是新增的。
+    for button in ["清空", "保存到原图", "保存为副本"] {
+        assert!(
+            texts.iter().any(|text| text == button),
+            "注释窗口底部应有 {button} 按钮，实际有 {texts:?}"
+        );
+    }
+    // 自动保存勾选框已移除。
+    assert!(
+        !texts.iter().any(|text| text.contains("切换图片时自动保存")),
+        "注释窗口不应再有自动保存勾选框，实际有 {texts:?}"
+    );
+}
+
+/// 直线与箭头没有内部区域：填充色整行不可设置。
+#[test]
+fn fill_color_is_disabled_for_line_and_arrow() {
+    for shape in [annotation::Shape::Line, annotation::Shape::Arrow] {
+        assert!(!shape.supports_fill(), "{} 不应有填充色", shape.label());
+    }
+    for shape in [annotation::Shape::Rect, annotation::Shape::Ellipse] {
+        assert!(shape.supports_fill(), "{} 应有填充色", shape.label());
+    }
+}
+
+/// 选中直线或箭头时，填充色一整行不可点：点了也不会改填充色。
+#[test]
+fn fill_color_row_does_not_accept_clicks_for_line_and_arrow() {
+    for shape in [annotation::Shape::Line, annotation::Shape::Arrow] {
+        let ctx = egui::Context::default();
+        let mut app = PhotoViewer::new();
+        app.anno_open = true;
+        app.source = Some(Arc::new(image::RgbaImage::new(4, 4)));
+        app.anno_shape = Some(shape);
+
+        // 先跑几帧让窗口排版稳定，再取出填充色一行的色块位置。
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        let mut swatches: Vec<egui::Pos2> = Vec::new();
+        for _ in 0..3 {
+            let output = ctx.run_pass(input.clone(), |ctx| app.annotation_window(ctx));
+            swatches.clear();
+            for clipped in &output.shapes {
+                if let egui::Shape::Circle(circle) = &clipped.shape {
+                    swatches.push(circle.center);
+                }
+            }
+            output.drop_without_applying_deltas();
+        }
+        assert!(!swatches.is_empty(), "窗口里应有颜色圆点");
+
+        // 逐个点击所有圆点：填充色一行不可点，线条颜色一行仍可点。
+        for pos in swatches {
+            input.events.clear();
+            input.events.push(pointer_button(pos, true));
+            input.events.push(pointer_button(pos, false));
+            let output = ctx.run_pass(input.clone(), |ctx| app.annotation_window(ctx));
+            output.drop_without_applying_deltas();
+        }
+        assert_eq!(
+            app.anno_fill, None,
+            "{} 时不应能设置填充色",
+            shape.label()
+        );
+    }
+}
+
+/// 对照组：矩形与椭圆可以设置填充色，说明上一条不是「点不到」造成的假象。
+#[test]
+fn fill_color_row_accepts_clicks_for_rect_and_ellipse() {
+    for shape in [annotation::Shape::Rect, annotation::Shape::Ellipse] {
+        let ctx = egui::Context::default();
+        let mut app = PhotoViewer::new();
+        app.anno_open = true;
+        app.source = Some(Arc::new(image::RgbaImage::new(4, 4)));
+        app.anno_shape = Some(shape);
+
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        let mut input = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        // 跑几帧让窗口排版稳定，再收集颜色圆点。
+        let mut swatches: Vec<egui::Pos2> = Vec::new();
+        for _ in 0..3 {
+            let output = ctx.run_pass(input.clone(), |ctx| app.annotation_window(ctx));
+            swatches.clear();
+            for clipped in &output.shapes {
+                if let egui::Shape::Circle(circle) = &clipped.shape {
+                    swatches.push(circle.center);
+                }
+            }
+            output.drop_without_applying_deltas();
+        }
+        assert!(!swatches.is_empty(), "窗口里应有颜色圆点");
+
+        // 逐个点击所有圆点：填充色一行可点，至少要点中一个颜色。
+        for pos in swatches {
+            input.events.clear();
+            input.events.push(pointer_button(pos, true));
+            input.events.push(pointer_button(pos, false));
+            let output = ctx.run_pass(input.clone(), |ctx| app.annotation_window(ctx));
+            output.drop_without_applying_deltas();
+        }
+        assert!(
+            app.anno_fill.is_some(),
+            "{} 时应能设置填充色",
+            shape.label()
+        );
+    }
+}
+
+/// 落笔时直线与箭头不带填充色，矩形与椭圆保留填充色。
+#[test]
+fn committed_annotation_drops_fill_for_open_shapes() {
+    let dir = anno_fixture("photo-viewer-anno-fill-test");
     let mut app = opened_anno_app(&dir);
-    app.settings.auto_save_annotation = true;
+    let rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(8.0, 4.0));
+    app.anno_color = annotation::Color::Red;
+    app.anno_fill = Some(annotation::Color::Blue);
+    app.anno_opacity = 0.5;
+
+    app.anno_drag = Some((egui::Vec2::new(0.0, 0.0), egui::Vec2::new(0.5, 0.5)));
+    app.commit_annotation(annotation::Shape::Rect, rect);
+    let anno = app.annotations.last().expect("应记录一条注释");
+    assert_eq!(anno.fill, Some(annotation::Color::Blue), "矩形应保留填充色");
+    assert_eq!(anno.opacity, 0.5, "透明度应写入注释");
+
+    app.anno_drag = Some((egui::Vec2::new(0.0, 0.0), egui::Vec2::new(0.5, 0.5)));
+    app.commit_annotation(annotation::Shape::Line, rect);
+    let anno = app.annotations.last().expect("应记录一条注释");
+    assert_eq!(anno.fill, None, "直线不应有填充色");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 另存为副本：副本带上注释，原图与注释列表都不动。
+#[test]
+fn save_annotation_copy_keeps_source_untouched() {
+    let dir = anno_fixture("photo-viewer-anno-copy-test");
+    let mut app = opened_anno_app(&dir);
     app.annotations.push(sample_annotation());
 
-    app.step(1);
-    assert_eq!(app.current_name(), "b.png", "自动保存后应正常换图");
-    assert!(app.annotations.is_empty(), "保存后注释列表应清空");
-    let saved = image::open(dir.join("a.png")).unwrap().to_rgba8();
+    app.save_annotation_copy();
+    let copy = dir.join("a_annotated.png");
+    assert!(copy.exists(), "应在同目录生成副本 {}", copy.display());
+    assert_eq!(app.annotations.len(), 1, "另存副本不应清空注释列表");
+    let original = image::open(dir.join("a.png")).unwrap().to_rgba8();
     assert_eq!(
-        saved.get_pixel(0, 0).0,
+        original.get_pixel(0, 0).0,
+        [255, 255, 255, 255],
+        "原图不应被另存为改动"
+    );
+    let copied = image::open(&copy).unwrap().to_rgba8();
+    assert_eq!(
+        copied.get_pixel(0, 0).0,
         [220, 40, 40, 255],
-        "自动保存应把注释写进原图"
+        "副本应包含注释"
     );
 
     std::fs::remove_dir_all(&dir).unwrap();
@@ -2102,7 +2560,7 @@ fn save_color_copy_keeps_source_untouched() {
     app.edit
         .color
         .set(Band::Red, Adjust { luminance: 60.0, ..Default::default() });
-    app.save_color_copy();
+    app.save_edit_copy();
 
     let copy = dir.join("a_edited.png");
     assert!(copy.exists(), "应在同目录生成副本 {}", copy.display());
@@ -2119,4 +2577,399 @@ fn save_color_copy_keeps_source_untouched() {
     );
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 存档里多余的字段不应让整份设置作废：删掉设置项后旧存档仍能读回。
+#[test]
+fn settings_survive_removed_fields() {
+    let mut storage = MemoryStorage {
+        kv: std::collections::HashMap::new(),
+    };
+    storage.set_string(
+        "settings",
+        "(background: Beige, cache_count: 1, hide_controls: false, zoom_step: 10.0, \
+         ocr_box_color: Blue, ocr_cache_cap: 100, auto_save_edit: false, \
+         auto_save_annotation: false, padding: 0)"
+            .to_string(),
+    );
+    let loaded = crate::settings::Settings::load(Some(&storage));
+    assert_eq!(loaded.background, crate::settings::Background::Beige);
+    assert_eq!(loaded.cache_count, 1);
+    assert_eq!(loaded.zoom_step, 10.0);
+}
+
+/// 内存版存储，用于验证设置能真正写入并读回。
+struct MemoryStorage {
+    kv: std::collections::HashMap<String, String>,
+}
+
+impl eframe::Storage for MemoryStorage {
+    fn get_string(&self, key: &str) -> Option<String> {
+        self.kv.get(key).cloned()
+    }
+
+    fn set_string(&mut self, key: &str, value: String) {
+        self.kv.insert(key.to_owned(), value);
+    }
+
+    fn remove_string(&mut self, key: &str) {
+        self.kv.remove(key);
+    }
+
+    fn flush(&mut self) {}
+}
+
+/// 第二排（折叠行）里应有查看信息按钮，点击后信息窗口打开。
+#[test]
+fn info_button_in_secondary_row_toggles_info_window() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(egui::FontDefinitions::empty());
+    let mut app = PhotoViewer::new();
+
+    // 收起状态下第二排不显示，按钮也不可点。
+    assert!(!app.info_open, "初始信息窗口应为关闭状态");
+    app.controls_expanded = true;
+
+    // 展开后统计第二排里的矢量图标位置。
+    let icon = secondary_row_icon(&mut app, &ctx).expect("第二排应画出图标按钮");
+    let pos = icon.center();
+    control_bar_ctx(&mut app, &ctx, vec![pointer_button(pos, true)]);
+    control_bar_ctx(&mut app, &ctx, vec![pointer_button(pos, false)]);
+    assert!(app.info_open, "点击第二排的查看信息按钮应打开信息窗口");
+
+    // 再点一次关闭。
+    let icon = secondary_row_icon(&mut app, &ctx).expect("第二排应画出图标按钮");
+    let pos = icon.center();
+    control_bar_ctx(&mut app, &ctx, vec![pointer_button(pos, true)]);
+    control_bar_ctx(&mut app, &ctx, vec![pointer_button(pos, false)]);
+    assert!(!app.info_open, "再次点击应关闭信息窗口");
+}
+
+/// 跑一帧控制栏，返回第二排里矢量图标的矩形。
+///
+/// 第二排在主排上方：按纵向位置挑出上半部分的那个图标。
+fn secondary_row_icon(app: &mut PhotoViewer, ctx: &egui::Context) -> Option<egui::Rect> {
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(800.0, 600.0),
+        )),
+        ..Default::default()
+    };
+    let output = ctx.run_ui(input, |ui| {
+        app.controls_panel(ui, egui::Color32::WHITE);
+        egui::CentralPanel::default().show(ui, |_| {});
+    });
+    let mut icons: Vec<egui::Rect> = Vec::new();
+    for clipped in &output.shapes {
+        match &clipped.shape {
+            egui::Shape::Path(path) => {
+                let mut bounds = egui::Rect::ZERO;
+                for (index, point) in path.points.iter().enumerate() {
+                    if index == 0 {
+                        bounds = egui::Rect::from_min_max(*point, *point);
+                    } else {
+                        bounds.extend_with(*point);
+                    }
+                }
+                // 只留图标大小的矢量路径，网格线之类的长条不算。
+                if bounds.width() < 40.0 && bounds.width() > 0.0 {
+                    icons.push(bounds);
+                }
+            }
+            // 信息图标带一个圆点，也要算进图标候选。
+            egui::Shape::Circle(circle) => {
+                icons.push(egui::Rect::from_center_size(
+                    circle.center,
+                    egui::vec2(circle.radius * 2.0, circle.radius * 2.0),
+                ));
+            }
+            _ => {}
+        }
+    }
+    output.drop_without_applying_deltas();
+    // 第二排的图标在控制栏顶部：取纵坐标最小的那个。
+    icons.into_iter().min_by(|a, b| a.top().total_cmp(&b.top()))
+}
+
+/// 信息窗口固定在左下角，并避开底部控制栏。
+#[test]
+fn info_window_sits_at_bottom_left_above_control_bar() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(egui::FontDefinitions::empty());
+    let mut app = PhotoViewer::new();
+    app.info_open = true;
+    app.controls_height = 40.0;
+
+    // 窗口首帧只测量尺寸，多跑几帧让它稳定。
+    let mut rect = egui::Rect::ZERO;
+    for _ in 0..4 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_pass(input, |ctx| {
+            rect = app.info_window(ctx).unwrap_or(rect);
+        });
+        output.drop_without_applying_deltas();
+    }
+
+    assert!(rect.width() > 0.0, "信息窗口应显示出来");
+    assert!(
+        (rect.left() - WINDOW_MARGIN).abs() < 1.0,
+        "窗口应贴住左边缘，实际 {rect:?}"
+    );
+    assert!(
+        (rect.bottom() - (800.0 - WINDOW_MARGIN - 40.0)).abs() < 1.0,
+        "窗口底边应在控制栏之上，实际 {rect:?}"
+    );
+}
+
+/// 信息窗口里画出曲线绘图区，并按通道选择只画对应的曲线。
+#[test]
+fn info_window_draws_curve_plot_area() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(egui::FontDefinitions::empty());
+    let mut app = PhotoViewer::new();
+    app.info_open = true;
+    // 一张红像素图片：只有红通道有计数。
+    app.source = Some(Arc::new(image::RgbaImage::from_pixel(
+        8,
+        8,
+        image::Rgba([200, 0, 0, 255]),
+    )));
+    app.histogram = Some(crate::histogram::Histogram::of_image(
+        app.source.as_ref().expect("已放入原图"),
+    ));
+
+    let mut plot = egui::Rect::ZERO;
+    for _ in 0..3 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_pass(input, |ctx| {
+            app.info_window(ctx);
+        });
+        plot = egui::Rect::ZERO;
+        for clipped in &output.shapes {
+            if let egui::Shape::Rect(rect) = &clipped.shape
+                && rect.rect.width() > 200.0
+                && rect.rect.height() > 80.0
+            {
+                plot = rect.rect;
+            }
+        }
+        output.drop_without_applying_deltas();
+    }
+
+    assert!(plot.width() > 0.0, "信息窗口应画出曲线绘图区");
+}
+
+/// 默认显示全部通道：下拉框写「全部通道」，且红绿蓝三条曲线都画出来。
+#[test]
+fn info_window_defaults_to_all_channels() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(egui::FontDefinitions::empty());
+    let mut app = PhotoViewer::new();
+    app.info_open = true;
+    // 一张三个通道都有计数的图。
+    app.source = Some(Arc::new(image::RgbaImage::from_pixel(
+        8,
+        8,
+        image::Rgba([200, 150, 100, 255]),
+    )));
+    app.histogram = Some(crate::histogram::Histogram::of_image(
+        app.source.as_ref().expect("已放入原图"),
+    ));
+
+    let mut texts: Vec<String> = Vec::new();
+    let mut curve_paths = 0usize;
+    let mut filled_paths = 0usize;
+    let mut output_has_rect_bars = false;
+    for _ in 0..3 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_pass(input, |ctx| {
+            app.info_window(ctx);
+        });
+        texts.clear();
+        curve_paths = 0;
+        filled_paths = 0;
+        output_has_rect_bars = false;
+        for clipped in &output.shapes {
+            match &clipped.shape {
+                egui::Shape::Text(text) => texts.push(text.galley.job.text.clone()),
+                // 曲线是点数很多的长折线；每条通道只画一条。
+                egui::Shape::Path(path) => {
+                    if path.points.len() > 100 {
+                        curve_paths += 1;
+                        // 曲线下方的填充改用竖条矩形，这里不该再出现带填充的多边形。
+                        if path.fill != egui::Color32::TRANSPARENT {
+                            filled_paths += 1;
+                        }
+                    }
+                }
+                // 竖条填充：又细又高的矩形。
+                egui::Shape::Rect(rect) => {
+                    if rect.rect.width() < 2.0 && rect.rect.height() > 2.0 {
+                        output_has_rect_bars = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        output.drop_without_applying_deltas();
+    }
+
+    assert_eq!(app.info_channel, crate::viewer::info::Channel::All);
+    assert!(
+        texts.iter().any(|text| text == "全部通道"),
+        "通道下拉框应显示全部通道，实际 {texts:?}"
+    );
+    // 三条通道各画一条曲线。
+    assert_eq!(
+        curve_paths, 3,
+        "全部通道应画出三条曲线，实际 {curve_paths}"
+    );
+    // 填充不能画成多边形路径：凹曲线的多边形填充会被三角化成扇形，
+    // 从起点拉出辐射状的线段。曲线下方不再填任何面积。
+    assert_eq!(
+        filled_paths, 0,
+        "曲线下方不应使用多边形填充，实际 {filled_paths} 条"
+    );
+    assert!(
+        !output_has_rect_bars,
+        "曲线下方不应再用竖条填充"
+    );
+}
+
+/// 端到端：打开图片 → 点第二排的查看信息 → 窗口显示大小与分辨率 → 直方图统计完成。
+#[test]
+fn info_window_shows_file_size_resolution_and_curves() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(egui::FontDefinitions::empty());
+    let dir = std::env::temp_dir().join("photo-viewer-info-e2e-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    // 一张 8x4 的图：左半纯红右半纯绿，直方图能分出两个通道。
+    let mut img = image::RgbaImage::new(8, 4);
+    for y in 0..4 {
+        for x in 0..8 {
+            let color = if x < 4 {
+                image::Rgba([200, 0, 0, 255])
+            } else {
+                image::Rgba([0, 200, 0, 255])
+            };
+            img.put_pixel(x, y, color);
+        }
+    }
+    let path = dir.join("a.png");
+    img.save(&path).unwrap();
+
+    let mut app = PhotoViewer::new();
+    open_and_wait(&mut app, &path);
+    app.source = Some(Arc::new(img));
+    app.content_size = [8, 4];
+    app.controls_expanded = true;
+
+    // 点第二排的查看信息按钮。
+    let icon = secondary_row_icon(&mut app, &ctx).expect("第二排应画出图标按钮");
+    let pos = icon.center();
+    control_bar_ctx(&mut app, &ctx, vec![pointer_button(pos, true)]);
+    control_bar_ctx(&mut app, &ctx, vec![pointer_button(pos, false)]);
+    assert!(app.info_open, "应打开信息窗口");
+
+    // 文件大小在打开时读一次。
+    assert_eq!(
+        app.info_file_size,
+        Some(std::fs::metadata(&path).unwrap().len()),
+        "文件大小应与磁盘上的文件一致"
+    );
+
+    // 跑几帧：窗口会请求直方图统计，结果从后台线程回来。
+    let mut texts: Vec<String> = Vec::new();
+    for _ in 0..20 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_pass(input, |ctx| {
+            app.info_window(ctx);
+        });
+        texts.clear();
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                texts.push(text.galley.job.text.clone());
+            }
+        }
+        output.drop_without_applying_deltas();
+        if app.histogram.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    app.poll_histogram();
+
+    // 面板文字里有文件大小与分辨率。
+    assert!(
+        texts.iter().any(|text| text == "文件大小"),
+        "信息面板应显示文件大小，实际 {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text == "分辨率"),
+        "信息面板应显示分辨率，实际 {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text == "8 × 4"),
+        "分辨率应为 8 × 4，实际 {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text == "颜色曲线"),
+        "信息面板应显示颜色曲线，实际 {texts:?}"
+    );
+
+    // 直方图统计回来了，且红绿两通道各占一半。
+    let histogram = app.histogram.expect("直方图统计应完成");
+    assert_eq!(histogram.total, 32);
+    assert_eq!(histogram.r[200], 16, "左半是红色");
+    assert_eq!(histogram.g[200], 16, "右半是绿色");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 换图后旧的直方图不再复用：内容标识变了就要重新统计。
+#[test]
+fn histogram_is_recomputed_when_content_changes() {    let mut app = PhotoViewer::new();
+    app.source = Some(Arc::new(image::RgbaImage::new(8, 8)));
+
+    // 首次请求：提交统计任务。
+    app.request_histogram();
+    assert_eq!(app.histogram_pending_key, Some((app.source_id, app.content_version)));
+    let first = app.histogram_pending_key;
+
+    // 同一份内容不重复提交。
+    app.request_histogram();
+    assert_eq!(app.histogram_pending_key, first, "同一内容不应重复提交统计");
+
+    // 内容版本变化（编辑预览）：重新统计。
+    app.content_version += 1;
+    app.request_histogram();
+    assert_ne!(
+        app.histogram_pending_key, first,
+        "内容变了应重新统计直方图"
+    );
 }

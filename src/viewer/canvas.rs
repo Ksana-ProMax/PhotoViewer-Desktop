@@ -732,17 +732,23 @@ impl PhotoViewer {
         let Some((start, end)) = self.anno_drag.take() else {
             return;
         };
+        // 直线与箭头没有内部区域，填充色自动失效。
+        let fill = if shape.supports_fill() { self.anno_fill } else { None };
         let anno = annotation::Annotation {
             shape,
             color: self.anno_color,
+            fill,
+            opacity: self.anno_opacity,
             width_pct: self.anno_width,
             start,
             end,
         };
         eprintln!(
-            "[anno] 添加注释: {:?} 颜色 {:?} 粗细 {}%，屏幕起点 {:?} 终点 {:?}",
+            "[anno] 添加注释: {:?} 颜色 {:?} 填充 {:?} 透明度 {:.0}% 粗细 {}%，屏幕起点 {:?} 终点 {:?}",
             anno.shape,
             anno.color,
+            anno.fill,
+            anno.opacity * 100.0,
             anno.width_pct,
             annotation::screen_point(start, rect),
             annotation::screen_point(end, rect)
@@ -762,6 +768,12 @@ impl PhotoViewer {
             let preview = annotation::Annotation {
                 shape,
                 color: self.anno_color,
+                fill: if shape.supports_fill() {
+                    self.anno_fill
+                } else {
+                    None
+                },
+                opacity: self.anno_opacity,
                 width_pct: self.anno_width,
                 start,
                 end,
@@ -780,14 +792,35 @@ impl PhotoViewer {
                 .annotations
                 .first()
                 .map(|ann| annotation::screen_point(ann.start, rect));
+            // 箭头额外打印箭身与尖端的屏幕坐标：箭身终点必须早于尖端，
+            // 否则笔宽矩形会从三角形里穿出去。
+            let arrow = self
+                .annotations
+                .first()
+                .filter(|ann| ann.shape == annotation::Shape::Arrow)
+                .map(|ann| {
+                    let size = egui::Vec2::new(rect.width(), rect.height());
+                    let geo = annotation::screen_geometry(
+                        ann.shape,
+                        ann.start,
+                        ann.end,
+                        rect,
+                        annotation::stroke_width(ann.width_pct, size),
+                    );
+                    annotation::arrow_summary(&geo)
+                });
             eprintln!(
-                "[anno] 叠加绘制 {} 条注释，图片矩形 min=({:.1},{:.1}) size=({:.1},{:.1})，首条起点屏幕坐标 {:?}",
+                "[anno] 叠加绘制 {} 条注释，图片矩形 min=({:.1},{:.1}) size=({:.1},{:.1})，首条起点屏幕坐标 {:?}{}",
                 self.annotations.len(),
                 rect.min.x,
                 rect.min.y,
                 rect.width(),
                 rect.height(),
-                sample
+                sample,
+                match arrow {
+                    Some(summary) => format!("，{summary}"),
+                    None => String::new(),
+                }
             );
         }
     }

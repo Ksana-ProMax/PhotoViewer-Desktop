@@ -356,6 +356,10 @@ impl Loader {
 }
 
 fn decode(path: &PathBuf) -> Result<RgbaImage, String> {
+    // 相机 RAW 走专用解码：image crate 不认识这些格式。
+    if crate::raw::is_raw_path(path) {
+        return crate::raw::decode(path);
+    }
     let reader = image::ImageReader::open(path)
         .map_err(|err| format!("无法打开文件: {err}"))?
         .with_guessed_format()

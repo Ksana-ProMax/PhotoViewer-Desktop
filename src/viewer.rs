@@ -11,6 +11,9 @@ use image::RgbaImage;
 use crate::annotation;
 use crate::colormix::Band;
 use crate::editor::{self, EditState};
+use crate::histogram::Histogram;
+use crate::histogram_worker::HistogramWorker;
+use crate::icons;
 use crate::loader::Loader;
 use crate::ocr::TextBox;
 use crate::ocr_cache::OcrCache;
@@ -21,6 +24,7 @@ use crate::video::VideoPlayer;
 mod canvas;
 mod controls;
 mod core;
+mod info;
 mod panels;
 mod widgets;
 
@@ -47,8 +51,8 @@ const WINDOW_MARGIN: f32 = 16.0;
 const CLOSE_ICON_SIZE: f32 = 11.0;
 /// 数值调节按钮的图标尺寸（点）。
 const STEP_ICON_SIZE: f32 = 12.0;
-/// 控制栏第二排的预留高度（点）。
-const SECOND_ROW_HEIGHT: f32 = 24.0;
+/// 控制栏第二排的预留高度（点），与图标按钮同高。
+const SECOND_ROW_HEIGHT: f32 = icons::ICON_SIZE + 6.0;
 /// 图片比视口大出多少比例后，缩放才完全跟随光标；中间为居中到光标的平滑过渡。
 const BLEND_RATIO: f32 = 0.15;
 /// 视频播放条高度（点）。
@@ -190,6 +194,10 @@ pub struct PhotoViewer {
     anno_shape: Option<annotation::Shape>,
     /// 注释颜色。
     anno_color: annotation::Color,
+    /// 注释填充色：None 表示不填充。
+    anno_fill: Option<annotation::Color>,
+    /// 注释不透明度：0~1，1 为完全不透明。
+    anno_opacity: f32,
     /// 注释粗细：占图片短边的百分比。
     anno_width: f32,
     /// 当前图片的注释列表。
@@ -206,6 +214,22 @@ pub struct PhotoViewer {
     video_tex: Option<egui::TextureHandle>,
     /// 当前识别任务是否允许写入缓存：视频帧的识别结果不进缓存。
     ocr_cacheable: bool,
+    /// 信息面板是否打开。
+    info_open: bool,
+    /// 信息面板当前显示的通道。
+    info_channel: info::Channel,
+    /// 当前图片的文件大小（字节），打开信息面板时读取。
+    info_file_size: Option<u64>,
+    /// 当前图片的颜色直方图，后台统计的结果。
+    histogram: Option<Histogram>,
+    /// 直方图对应的内容标识：(图片代号, 内容版本)。
+    histogram_key: Option<(u64, u64)>,
+    /// 在途统计的内容标识：与当前内容不一致时旧结果会被丢弃。
+    histogram_pending_key: Option<(u64, u64)>,
+    /// 直方图统计的令牌，用于丢弃过期结果。
+    histogram_token: u64,
+    /// 直方图后台统计线程。
+    histogram_worker: HistogramWorker,
 }
 
 /// 把秒数格式化成 mm:ss，超过一小时带小时位。
@@ -319,6 +343,8 @@ impl PhotoViewer {
             anno_open: false,
             anno_shape: None,
             anno_color: annotation::Color::Blue,
+            anno_fill: None,
+            anno_opacity: 1.0,
             anno_width: 1.0,
             annotations: Vec::new(),
             anno_drag: None,
@@ -327,6 +353,14 @@ impl PhotoViewer {
             video: VideoPlayer::new(),
             video_tex: None,
             ocr_cacheable: true,
+            info_open: false,
+            info_channel: info::Channel::All,
+            info_file_size: None,
+            histogram: None,
+            histogram_key: None,
+            histogram_pending_key: None,
+            histogram_token: 0,
+            histogram_worker: HistogramWorker::spawn(),
         }
     }
 
@@ -435,6 +469,7 @@ impl eframe::App for PhotoViewer {
         self.poll_video(&ctx);
         self.poll_ocr(&ctx);
         self.poll_editor();
+        self.poll_histogram();
         self.handle_shortcuts(&ctx);
         self.handle_drop(&ctx);
 
@@ -450,19 +485,14 @@ impl eframe::App for PhotoViewer {
         }
         // 先画控制栏：浮动窗口要按它的高度上移，避免互相遮挡。
         if self.controls_visible(&ctx) {
-            let response = egui::Panel::bottom("controls")
-                .frame(
-                    egui::Frame::new()
-                        .fill(background)
-                        .inner_margin(egui::Margin::symmetric(8, 6)),
-                )
-                .show(ui, |ui| self.controls(ui));
+            let response = self.controls_panel(ui, background);
             self.controls_height = response.response.rect.height();
         }
         let _ = self.settings_window(&ctx);
         self.edit_window(&ctx);
         self.color_window(&ctx);
         self.annotation_window(&ctx);
+        self.info_window(&ctx);
         self.ocr_popup(&ctx);
         // 换图确认框最后画，保证盖在其它浮动窗口之上。
         self.switch_confirm(&ctx);

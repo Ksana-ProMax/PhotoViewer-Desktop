@@ -425,11 +425,16 @@ impl PhotoViewer {
             return;
         }
         let edited = self.edit.apply(source.as_ref());
-        match editor::save_to(&path, &edited) {
+        let raw_file = crate::raw::is_raw_path(&path);
+        let target = overwrite_target(&path, "_edited");
+        if raw_file && target.exists() {
+            eprintln!("[edit] 副本已存在，将被覆盖: {}", target.display());
+        }
+        match editor::save_to(&target, &edited) {
             Ok(()) => {
                 eprintln!(
-                    "[edit] 已覆盖保存 {} ({}x{})",
-                    path.display(),
+                    "[edit] 已保存 {} ({}x{})",
+                    target.display(),
                     edited.width(),
                     edited.height()
                 );
@@ -440,11 +445,17 @@ impl PhotoViewer {
                 self.source_id += 1;
                 self.edit_token += 1;
                 self.content_size = [edited.width() as usize, edited.height() as usize];
-                // 原文件已改写，缓存里的旧图必须失效。
-                self.loader.invalidate(&path);
+                // 原文件已改写，缓存里的旧图必须失效；RAW 副本不改原文件，缓存仍然有效。
+                if !raw_file {
+                    self.loader.invalidate(&path);
+                }
                 self.set_display(edited);
                 self.clear_ocr();
-                self.status = Some("已保存并覆盖原图".to_string());
+                self.status = Some(if raw_file {
+                    format!("RAW 原文件未改动，已另存为 {}", file_name_of(&target))
+                } else {
+                    "已保存并覆盖原图".to_string()
+                });
             }
             Err(err) => {
                 eprintln!("[edit] 保存失败: {err}");
@@ -479,9 +490,16 @@ impl PhotoViewer {
         }
     }
 
-    /// 另存为编辑：把当前编辑结果写成同目录的副本，原文件不动。
-    pub(super) fn save_color_copy(&mut self) {
-        perf_scope!("另存为编辑");
+    /// 当前文件是否是相机 RAW：RAW 不能重新编码，写回原图的入口要禁用。
+    pub(super) fn current_is_raw(&self) -> bool {
+        self.current_path
+            .as_deref()
+            .is_some_and(crate::raw::is_raw_path)
+    }
+
+    /// 另存为副本：把当前编辑结果写成同目录的副本，原文件不动。
+    pub(super) fn save_edit_copy(&mut self) {
+        perf_scope!("另存为副本");
         let Some(path) = self.current_path.clone() else {
             return;
         };
@@ -493,14 +511,14 @@ impl PhotoViewer {
             return;
         }
         let edited = self.edit.apply(source.as_ref());
-        let target = copy_path(&path);
+        let target = copy_target(&path, "_edited");
         if target.exists() {
-            eprintln!("[color] 副本已存在，将被覆盖: {}", target.display());
+            eprintln!("[copy] 副本已存在，将被覆盖: {}", target.display());
         }
         match editor::save_to(&target, &edited) {
             Ok(()) => {
                 eprintln!(
-                    "[color] 已另存为 {} ({}x{})",
+                    "[copy] 已另存为 {} ({}x{})",
                     target.display(),
                     edited.width(),
                     edited.height()
@@ -512,7 +530,7 @@ impl PhotoViewer {
                 self.status = Some(format!("已另存为 {name}"));
             }
             Err(err) => {
-                eprintln!("[color] 另存为失败: {err}");
+                eprintln!("[copy] 另存为失败: {err}");
                 self.status = Some(err);
             }
         }
@@ -541,20 +559,12 @@ impl PhotoViewer {
         self.anno_log_sig = None;
     }
 
-    /// 换图前的注释处理：无注释直接放行，开启自动保存则先保存，否则推迟等确认。
+    /// 换图前的注释处理：无注释直接放行，有注释则推迟等待用户确认。
     ///
     /// 返回 false 表示换图被推迟，换图请求已记在 `pending_switch` 里。
     pub(super) fn prepare_switch(&mut self, intent: SwitchIntent) -> bool {
         if self.annotations.is_empty() {
             return true;
-        }
-        if self.settings.auto_save_annotation {
-            eprintln!("[anno] 自动保存开启，换图前保存注释");
-            self.save_annotations();
-            // 保存成功时注释列表已清空；失败时仍需用户确认。
-            if self.annotations.is_empty() {
-                return true;
-            }
         }
         eprintln!("[anno] 存在未保存的注释，换图推迟等待确认");
         self.pending_switch = Some(intent);
@@ -580,11 +590,16 @@ impl PhotoViewer {
             eprintln!("[anno] 保存注释时一并写入未保存的编辑");
         }
         annotation::draw_on_image(&mut composed, &self.annotations);
-        match editor::save_to(&path, &composed) {
+        let raw_file = crate::raw::is_raw_path(&path);
+        let target = overwrite_target(&path, "_annotated");
+        if raw_file && target.exists() {
+            eprintln!("[anno] 副本已存在，将被覆盖: {}", target.display());
+        }
+        match editor::save_to(&target, &composed) {
             Ok(()) => {
                 eprintln!(
-                    "[anno] 已覆盖保存 {} ({}x{})",
-                    path.display(),
+                    "[anno] 已保存 {} ({}x{})",
+                    target.display(),
                     composed.width(),
                     composed.height()
                 );
@@ -595,17 +610,64 @@ impl PhotoViewer {
                 self.source_id += 1;
                 self.edit_token += 1;
                 self.content_size = [composed.width() as usize, composed.height() as usize];
-                // 原文件已改写，缓存里的旧图必须失效。
-                self.loader.invalidate(&path);
+                // 原文件已改写，缓存里的旧图必须失效；RAW 副本不改原文件，缓存仍然有效。
+                if !raw_file {
+                    self.loader.invalidate(&path);
+                }
                 self.set_display(composed);
                 self.clear_ocr();
                 // 注释已经写进文件，列表清空。
                 self.annotations.clear();
                 self.anno_drag = None;
-                self.status = Some("已保存注释并覆盖原图".to_string());
+                self.status = Some(if raw_file {
+                    format!("RAW 原文件未改动，已另存为 {}", file_name_of(&target))
+                } else {
+                    "已保存注释并覆盖原图".to_string()
+                });
             }
             Err(err) => {
                 eprintln!("[anno] 保存失败: {err}");
+                self.status = Some(err);
+            }
+        }
+    }
+
+    /// 另存为副本：把注释画到当前编辑结果上写成同目录副本，原图与注释列表都不动。
+    pub(super) fn save_annotation_copy(&mut self) {
+        perf_scope!("另存注释副本");
+        if self.annotations.is_empty() {
+            self.status = Some("没有需要保存的注释".to_string());
+            return;
+        }
+        let Some(path) = self.current_path.clone() else {
+            return;
+        };
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        // 底图用编辑后的结果，保证副本内容与屏幕一致。
+        let mut composed = self.edit.apply(source.as_ref());
+        annotation::draw_on_image(&mut composed, &self.annotations);
+        let target = copy_target(&path, "_annotated");
+        if target.exists() {
+            eprintln!("[anno] 副本已存在，将被覆盖: {}", target.display());
+        }
+        match editor::save_to(&target, &composed) {
+            Ok(()) => {
+                eprintln!(
+                    "[anno] 已另存为 {} ({}x{})",
+                    target.display(),
+                    composed.width(),
+                    composed.height()
+                );
+                let name = target
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                self.status = Some(format!("已另存为 {name}"));
+            }
+            Err(err) => {
+                eprintln!("[anno] 另存为失败: {err}");
                 self.status = Some(err);
             }
         }
@@ -959,13 +1021,39 @@ impl PhotoViewer {
         }
     }
 }
-/// 副本路径：原图同目录，文件名加 _edited 后缀，扩展名保持不变。
-fn copy_path(path: &Path) -> PathBuf {
+/// 副本路径：原图同目录，文件名加指定后缀，扩展名保持不变。
+fn copy_path(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_stem().unwrap_or_default().to_os_string();
-    name.push("_edited");
+    name.push(suffix);
     if let Some(ext) = path.extension() {
         name.push(".");
         name.push(ext);
     }
     path.with_file_name(name)
+}
+
+/// 覆盖保存的目标：普通图片写回原图；RAW 无法编码，改存 PNG 副本，原文件不动。
+fn overwrite_target(path: &Path, raw_suffix: &str) -> PathBuf {
+    if !crate::raw::is_raw_path(path) {
+        return path.to_path_buf();
+    }
+    let mut target = copy_path(path, raw_suffix);
+    target.set_extension("png");
+    target
+}
+
+/// 另存副本的目标：RAW 副本用 PNG 扩展名，其余保持原格式。
+fn copy_target(path: &Path, suffix: &str) -> PathBuf {
+    let mut target = copy_path(path, suffix);
+    if crate::raw::is_raw_path(path) {
+        target.set_extension("png");
+    }
+    target
+}
+
+/// 文件名，用于状态提示。
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }

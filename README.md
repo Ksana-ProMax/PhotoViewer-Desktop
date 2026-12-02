@@ -10,22 +10,63 @@
 - 缩放：滚轮缩放、`Ctrl` + 滚轮调步进、1:1、适应视口、缩放锚点跟随光标
 - 图片编辑：亮度/对比度/饱和度等，可覆盖原图或另存副本
 - 本地 OCR：PaddleOCR PP-OCRv5 导出的 ONNX，CPU 推理，检测走 DirectML 加速
-- 注释：矩形 / 箭头 / 画笔，保存时直接写回原图
+- 注释：矩形 / 椭圆形 / 直线 / 箭头，支持线条色、填充色与透明度，可写回原图或另存副本
 - 视频播放：走系统自带的 Windows Media Foundation 解码器
+- 相机 RAW：索尼 ARW 等原始格式直接显影打开；RAW 不能重新编码，编辑与注释结果另存为 PNG，原文件不动
+
+### RAW 的保存限制
+
+RAW 无法重新编码，因此打开 RAW 时各面板里「写回原图」的按钮一律置灰不可点：
+
+- 编辑图片窗口的「保存到原图」
+- 颜色调整窗口的「保存编辑」
+- 注释窗口的「保存到原图」
+
+改用各面板的副本按钮保存，产物写到同目录（RAW 一律为 PNG，普通图片保留原格式）：
+
+| 入口 | 产物 |
+| --- | --- |
+| 编辑图片 → 保存为副本 | `xxx_edited.<原格式>`，RAW 为 `xxx_edited.png` |
+| 颜色调整 → 另存为编辑 | `xxx_edited.<原格式>`，RAW 为 `xxx_edited.png` |
+| 注释 → 保存为副本 | `xxx_annotated.<原格式>`，RAW 为 `xxx_annotated.png` |
 
 ## 环境要求
 
 - Windows 10 / 11 x64
 - Rust 2024 edition（构建用）
-- `models/` 目录（OCR 模型，**不入库**，需自行准备）：
-  `det.onnx`、`rec.onnx`、`dict.txt`，来自 PaddleOCR 官方 PP-OCRv5 导出。
-  缺少时 OCR 会提示“缺少模型文件”，其余功能照常可用。
+- `models/` 目录（**不入库**，需自行准备）：
+  - OCR 模型：`det.onnx`、`rec.onnx`、`dict.txt`，来自 PaddleOCR 官方 PP-OCRv5 导出。
+  - 缺少时识别功能不可用，其余功能照常可用。
+
+## 注释
+
+底栏的注释按钮打开注释窗口，形状用图标表示（矩形、椭圆形、直线、箭头）：
+
+| 项目 | 说明 |
+| --- | --- |
+| 绘制形状 | 四个形状图标，点一下进入该形状的绘制模式，画完一条即退出 |
+| 线条颜色 | 蓝、红、绿、黄、黑、紫六色，决定描边与箭头颜色 |
+| 填充色 | 同样的六色，决定矩形 / 椭圆内部的填充色；空心圆表示不填充 |
+| 线条粗细 | 占图片短边的百分比（0.1~10%） |
+| 透明度 | 整条注释的不透明度（0~100%，默认 100%） |
+
+直线与箭头没有内部区域，选中它们时**填充色整行自动失效且不可设置**；
+落笔时这两类形状也会自动丢弃填充色。
+
+底部三个按钮：
+
+- **清空**：丢掉当前图片的全部注释。
+- **保存到原图**：把注释画进原图并覆盖写盘。
+- **保存为副本**：把注释画进同目录的 `xxx_annotated.png`，**原图与注释列表都不动**。
+
+有未保存的注释时切换图片会弹出确认框，确认后注释才被丢弃。
 
 ## 构建与运行
 
 ```powershell
 cargo build --release          # 产物：target\release\photo-viewer.exe
 cargo test                     # 单元测试 + OCR 端到端测试
+cargo test -- --test-threads=1   # 串行跑（ONNX 推理类测试建议用这个）
 
 target\release\photo-viewer.exe              # 打开空窗口
 target\release\photo-viewer.exe <图片路径>    # 直接打开某张图
@@ -148,6 +189,7 @@ src/
   ocr.rs           ONNX 推理流水线（检测 → DB 后处理 → 裁剪 → CTC 识别）
   ocr_worker.rs    OCR 后台工作线程
   ocr_cache.rs     OCR 结果缓存
+  ort_env.rs       进程级共享的 ONNX Runtime 环境
   video.rs / video/mf.rs   视频播放与 Media Foundation 封装
   icons.rs         内嵌图标
   geometry.rs      几何与坐标映射

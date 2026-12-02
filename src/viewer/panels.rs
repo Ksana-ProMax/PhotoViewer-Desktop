@@ -4,6 +4,7 @@ use super::*;
 use super::widgets::*;
 
 use crate::colormix::{ColorMixer, HUE_RANGE};
+use crate::icons;
 use crate::settings::BoxColor;
 
 impl PhotoViewer {
@@ -116,9 +117,12 @@ impl PhotoViewer {
         let mut edit = self.edit;
         let mut auto_save = self.settings.auto_save_edit;
         let mut save = false;
+        let mut save_copy = false;
         let mut reset = false;
         let mut close_clicked = false;
         let has_image = self.source.is_some();
+        // RAW 不能重新编码，写回原图的入口要禁用。
+        let is_raw = self.current_is_raw();
 
         egui::Window::new("编辑图片")
             .open(&mut open)
@@ -205,10 +209,18 @@ impl PhotoViewer {
                     if ui.button("重置").clicked() {
                         reset = true;
                     }
-                    if ui.button("保存到原图").clicked() {
+                    // RAW 不能重新编码：写回原图的入口禁用，只保留另存副本。
+                    let save_btn = ui.add_enabled(!is_raw, egui::Button::new("保存到原图"));
+                    if save_btn.clicked() {
                         save = true;
                     }
+                    if ui.button("保存为副本").clicked() {
+                        save_copy = true;
+                    }
                 });
+                if is_raw {
+                    ui.label("RAW 不能写回原图，保存结果写入同目录副本");
+                }
                 });
             });
 
@@ -233,6 +245,9 @@ impl PhotoViewer {
         if save {
             self.save_edits();
         }
+        if save_copy {
+            self.save_edit_copy();
+        }
     }
 
     /// 颜色调整面板：选择颜色分区后调节色相、饱和度与明度，底部为重置与保存。
@@ -250,6 +265,8 @@ impl PhotoViewer {
         let mut save_as = false;
         let mut close_clicked = false;
         let has_image = self.source.is_some();
+        // RAW 不能重新编码：写回原图的入口禁用。
+        let is_raw = self.current_is_raw();
 
         egui::Window::new("颜色调整")
             .open(&mut open)
@@ -295,13 +312,18 @@ impl PhotoViewer {
                     if ui.button("重置").clicked() {
                         reset = true;
                     }
-                    if ui.button("保存编辑").clicked() {
+                    // RAW 不能重新编码：写回原图的入口禁用，只保留另存副本。
+                    let save_btn = ui.add_enabled(!is_raw, egui::Button::new("保存编辑"));
+                    if save_btn.clicked() {
                         save = true;
                     }
                     if ui.button("另存为编辑").clicked() {
                         save_as = true;
                     }
                 });
+                if is_raw {
+                    ui.label("RAW 不能写回原图，保存结果写入同目录副本");
+                }
             });
 
         if close_clicked {
@@ -324,11 +346,11 @@ impl PhotoViewer {
             self.save_edits();
         }
         if save_as {
-            self.save_color_copy();
+            self.save_edit_copy();
         }
     }
 
-    /// 注释面板：形状、颜色、粗细与保存操作，样式与编辑图片窗口一致。
+    /// 注释面板：形状、线条与填充颜色、粗细、透明度与保存操作。
     pub(super) fn annotation_window(&mut self, ctx: &egui::Context) {
         if !self.anno_open {
             return;
@@ -338,11 +360,16 @@ impl PhotoViewer {
         let mut open = self.anno_open;
         let mut shape = self.anno_shape;
         let mut color = self.anno_color;
+        let mut fill = self.anno_fill;
         let mut width = self.anno_width;
-        let mut auto_save = self.settings.auto_save_annotation;
+        // 滑块用百分比，内部状态用 0~1 的不透明度。
+        let mut opacity = self.anno_opacity * 100.0;
         let mut clear = false;
         let mut save = false;
+        let mut save_copy = false;
         let mut close_clicked = false;
+        // RAW 不能重新编码：写回原图的入口禁用。
+        let is_raw = self.current_is_raw();
 
         egui::Window::new("注释")
             .open(&mut open)
@@ -359,33 +386,75 @@ impl PhotoViewer {
                 close_clicked = compact_title(ui, "注释", fg);
                 let has_image = self.source.is_some();
                 ui.add_enabled_ui(has_image, |ui| {
-                    // 形状：点一下即进入该形状的注释模式。
+                    // 形状：点一下即进入该形状的注释模式，图标表示形状。
                     ui.horizontal(|ui| {
+                        ui.label("绘制形状");
                         for option in annotation::Shape::ALL {
-                            if ui.selectable_label(shape == Some(option), option.label()).clicked() {
+                            let selected = shape == Some(option);
+                            let response = icons::toggle_button(
+                                ui,
+                                shape_icon(option),
+                                icons::ICON_SIZE,
+                                fg,
+                                selected,
+                            )
+                            .on_hover_text(option.label());
+                            if response.clicked() {
                                 shape = Some(option);
                             }
                         }
                     });
                     ui.horizontal(|ui| {
+                        ui.label("线条颜色");
                         for option in annotation::Color::ALL {
                             if color_swatch(ui, option, color == option, fg) {
                                 color = option;
                             }
                         }
                     });
-                    ui.label("线条粗细");
-                    ui.add(egui::Slider::new(&mut width, 0.1..=10.0).suffix("%"));
-                    ui.checkbox(&mut auto_save, "切换图片时自动保存");
+                    // 填充色：直线与箭头没有内部区域，此时整行不可设置。
+                    // 形状行在前，点击后本帧即可反映到填充色行的可用状态。
+                    let fill_enabled = shape.is_none_or(|s| s.supports_fill());
+                    ui.horizontal(|ui| {
+                        ui.label("填充色");
+                        ui.add_enabled_ui(fill_enabled, |ui| {
+                            if no_fill_swatch(ui, fill.is_none(), fg) {
+                                fill = None;
+                            }
+                            for option in annotation::Color::ALL {
+                                if color_swatch(ui, option, fill == Some(option), fg) {
+                                    fill = Some(option);
+                                }
+                            }
+                        });
+                    });
+                    // 粗细滑块与标题同行。
+                    ui.horizontal(|ui| {
+                        ui.label("线条粗细");
+                        ui.add(egui::Slider::new(&mut width, 0.1..=10.0).suffix("%"));
+                    });
+                    // 透明度滑块与标题同行。
+                    ui.horizontal(|ui| {
+                        ui.label("透明度");
+                        ui.add(egui::Slider::new(&mut opacity, 0.0..=100.0).suffix("%"));
+                    });
                     ui.separator();
                     ui.horizontal(|ui| {
-                        if ui.button("清空注释").clicked() {
+                        if ui.button("清空").clicked() {
                             clear = true;
                         }
-                        if ui.button("保存到原图").clicked() {
+                        // RAW 不能重新编码：写回原图的入口禁用，只保留另存副本。
+                        let save_btn = ui.add_enabled(!is_raw, egui::Button::new("保存到原图"));
+                        if save_btn.clicked() {
                             save = true;
                         }
+                        if ui.button("保存为副本").clicked() {
+                            save_copy = true;
+                        }
                     });
+                    if is_raw {
+                        ui.label("RAW 不能写回原图，保存结果写入同目录副本");
+                    }
                 });
             });
 
@@ -395,15 +464,12 @@ impl PhotoViewer {
         self.anno_open = open;
         self.anno_shape = shape;
         self.anno_color = color;
+        self.anno_fill = fill;
         self.anno_width = width;
+        self.anno_opacity = opacity / 100.0;
         // 窗口收起即结束注释模式，避免残留的形状等待下一次落笔。
         if !self.anno_open {
             self.anno_shape = None;
-        }
-        if auto_save != self.settings.auto_save_annotation {
-            self.settings.auto_save_annotation = auto_save;
-            self.settings_dirty = true;
-            eprintln!("[anno] 自动保存 -> {auto_save}");
         }
         if clear {
             self.clear_annotations();
@@ -411,6 +477,9 @@ impl PhotoViewer {
         }
         if save {
             self.save_annotations();
+        }
+        if save_copy {
+            self.save_annotation_copy();
         }
     }
 
