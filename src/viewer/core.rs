@@ -546,6 +546,8 @@ impl PhotoViewer {
         self.anno_open = false;
         self.color_open = false;
         self.anno_shape = None;
+        // 换图后取消在途推理并清空对话：旧图的回答不带到新图。
+        self.vlm_reset();
     }
 
     /// 清空当前图片的注释，并退出注释模式。

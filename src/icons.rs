@@ -31,6 +31,8 @@ pub enum Icon {
     Pause,
     /// 图片信息。
     Info,
+    /// 对话气泡。
+    Chat,
 }
 
 /// 图标外框尺寸（点）。
@@ -61,6 +63,7 @@ impl Icon {
             Icon::Play => play(painter, center, size, color),
             Icon::Pause => pause(painter, center, size, color),
             Icon::Info => info(painter, center, size, color),
+            Icon::Chat => chat(painter, center, size, color),
         }
     }
 }
@@ -525,6 +528,23 @@ fn info(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
     );
 }
 
+/// 对话气泡：圆角矩形加左下角小尾巴。
+fn chat(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size;
+    let w = stroke_of(s);
+    let body = egui::Rect::from_min_max(
+        egui::pos2(center.x - 0.36 * s, center.y - 0.34 * s),
+        egui::pos2(center.x + 0.36 * s, center.y + 0.20 * s),
+    );
+    painter.rect_stroke(body, CornerRadius::same(4), Stroke::new(w, color), egui::StrokeKind::Middle);
+    // 尾巴：从左下角折出的一小段折线。
+    let tail_top = egui::pos2(center.x - 0.26 * s, center.y + 0.19 * s);
+    let tail_tip = egui::pos2(center.x - 0.36 * s, center.y + 0.38 * s);
+    let tail_end = egui::pos2(center.x - 0.10 * s, center.y + 0.19 * s);
+    painter.add(egui::Shape::line_segment([tail_top, tail_tip], Stroke::new(w, color)));
+    painter.add(egui::Shape::line_segment([tail_tip, tail_end], Stroke::new(w, color)));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,6 +574,7 @@ mod tests {
             Icon::Play,
             Icon::Pause,
             Icon::Info,
+            Icon::Chat,
         ];
         let ctx = egui::Context::default();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {

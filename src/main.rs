@@ -25,6 +25,8 @@ mod raw;
 mod settings;
 mod video;
 mod viewer;
+mod vlm;
+mod vlm_worker;
 
 #[cfg(test)]
 mod ocr_e2e_test;

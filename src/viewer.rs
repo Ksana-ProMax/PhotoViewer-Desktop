@@ -1,5 +1,6 @@
 //! 应用外壳：应用状态与帧循环；界面逻辑按 core/canvas/controls/panels 分模块。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
@@ -20,12 +21,15 @@ use crate::ocr_cache::OcrCache;
 use crate::ocr_worker;
 use crate::settings::{Background, Settings};
 use crate::video::VideoPlayer;
+use crate::vlm::Backend;
+use crate::vlm_worker::{self, VlmWorker};
 
 mod canvas;
 mod controls;
 mod core;
 mod info;
 mod panels;
+mod vlm_panel;
 mod widgets;
 
 use widgets::apply_background_style;
@@ -65,6 +69,15 @@ const SLOW_FRAME_MS: f64 = 32.0;
 
 /// 目录扫描的结果：图片列表，失败时带错误信息。
 type ScanResult = Result<Vec<PathBuf>, String>;
+
+/// 一条对话消息：AI 的发言用独立底色与用户提问区分。
+#[derive(Clone)]
+struct VlmMessage {
+    /// 是否为 AI 的发言。
+    from_ai: bool,
+    /// 消息正文：AI 消息在流式推理过程中逐步追加。
+    text: String,
+}
 
 /// 图片查看器：底部控制栏前后切换，画布按缩放比例显示图片。
 pub struct PhotoViewer {
@@ -230,6 +243,30 @@ pub struct PhotoViewer {
     histogram_token: u64,
     /// 直方图后台统计线程。
     histogram_worker: HistogramWorker,
+    /// VLM 对话窗口是否打开。
+    vlm_open: bool,
+    /// VLM 推理后台线程。
+    vlm_worker: VlmWorker,
+    /// 推理任务令牌，用于丢弃过期结果。
+    vlm_token: u64,
+    /// 当前是否有推理在途。
+    vlm_running: bool,
+    /// 当前是否正在加载模型。
+    vlm_loading: bool,
+    /// 当前图片的对话内容：提问与流式回答按发言顺序排列。
+    vlm_messages: Vec<VlmMessage>,
+    /// 当前对话所属的图片路径：换图时用它把对话归档到缓存。
+    vlm_chat_path: Option<PathBuf>,
+    /// 各图片的对话缓存：窗口未关闭时换图再换回，直接取回缓存。
+    vlm_cache: HashMap<PathBuf, Vec<VlmMessage>>,
+    /// 待发送的提问。
+    vlm_prompt: String,
+    /// 上一次推理的错误信息。
+    vlm_error: Option<String>,
+    /// 探测到的推理后端，首次探测后缓存复用。
+    vlm_backend: Option<Backend>,
+    /// 待确认的提问：CPU 推理确认后才提交。
+    vlm_pending: Option<String>,
 }
 
 /// 把秒数格式化成 mm:ss，超过一小时带小时位。
@@ -361,6 +398,18 @@ impl PhotoViewer {
             histogram_pending_key: None,
             histogram_token: 0,
             histogram_worker: HistogramWorker::spawn(),
+            vlm_open: false,
+            vlm_worker: VlmWorker::spawn(vlm_worker::default_model_dir()),
+            vlm_token: 0,
+            vlm_running: false,
+            vlm_loading: false,
+            vlm_messages: Vec::new(),
+            vlm_chat_path: None,
+            vlm_cache: HashMap::new(),
+            vlm_prompt: String::new(),
+            vlm_error: None,
+            vlm_backend: None,
+            vlm_pending: None,
         }
     }
 
@@ -468,6 +517,7 @@ impl eframe::App for PhotoViewer {
         self.poll(&ctx);
         self.poll_video(&ctx);
         self.poll_ocr(&ctx);
+        self.poll_vlm(&ctx);
         self.poll_editor();
         self.poll_histogram();
         self.handle_shortcuts(&ctx);
@@ -494,6 +544,8 @@ impl eframe::App for PhotoViewer {
         self.annotation_window(&ctx);
         self.info_window(&ctx);
         self.ocr_popup(&ctx);
+        self.vlm_panel(&ctx);
+        self.vlm_cpu_confirm(&ctx);
         // 换图确认框最后画，保证盖在其它浮动窗口之上。
         self.switch_confirm(&ctx);
 

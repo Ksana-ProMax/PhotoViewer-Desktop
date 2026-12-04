@@ -30,7 +30,7 @@ impl PhotoViewer {
                 egui::vec2(-WINDOW_MARGIN, -(WINDOW_MARGIN + self.controls_height)),
             )
             .show(ctx, |ui| {
-                close_clicked = compact_title(ui, "设置", fg);
+                close_clicked = compact_title(ui, "设置", None, fg);
                 egui::Grid::new("settings_grid")
                     .num_columns(2)
                     .striped(true)
@@ -136,7 +136,7 @@ impl PhotoViewer {
                 egui::vec2(-WINDOW_MARGIN, -(WINDOW_MARGIN + self.controls_height)),
             )
             .show(ctx, |ui| {
-                close_clicked = compact_title(ui, "编辑图片", fg);
+                close_clicked = compact_title(ui, "编辑图片", None, fg);
                 ui.add_enabled_ui(has_image, |ui| {
                 // 抬头与选项同行：左列是项目名，右列是对应的选项。
                 egui::Grid::new("edit_grid")
@@ -280,7 +280,7 @@ impl PhotoViewer {
                 egui::vec2(-WINDOW_MARGIN, -(WINDOW_MARGIN + self.controls_height)),
             )
             .show(ctx, |ui| {
-                close_clicked = compact_title(ui, "颜色调整", fg);
+                close_clicked = compact_title(ui, "颜色调整", None, fg);
                 ui.add_enabled_ui(has_image, |ui| {
                     // 第一排：颜色分区，点选切换正在调节的颜色。
                     ui.horizontal(|ui| {
@@ -383,7 +383,7 @@ impl PhotoViewer {
                 egui::vec2(-WINDOW_MARGIN, -(WINDOW_MARGIN + self.controls_height)),
             )
             .show(ctx, |ui| {
-                close_clicked = compact_title(ui, "注释", fg);
+                close_clicked = compact_title(ui, "注释", None, fg);
                 let has_image = self.source.is_some();
                 ui.add_enabled_ui(has_image, |ui| {
                     // 形状：点一下即进入该形状的注释模式，图标表示形状。
@@ -562,7 +562,7 @@ impl PhotoViewer {
                 egui::vec2(-WINDOW_MARGIN, WINDOW_MARGIN),
             )
             .show(ctx, |ui| {
-                close_clicked = compact_title(ui, "识别文字", fg);
+                close_clicked = compact_title(ui, "识别文字", None, fg);
                 ui.label(format!("置信度 {:.1}%", score * 100.0));
                 ui.separator();
                 if text.is_empty() {

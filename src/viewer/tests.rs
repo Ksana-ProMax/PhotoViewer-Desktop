@@ -802,7 +802,7 @@ fn compact_title_bar_is_shorter_than_default() {
                 .resizable(false)
                 .title_bar(false)
                 .show(ctx, |ui| {
-                    compact_title(ui, "紧凑", egui::Color32::WHITE);
+                    compact_title(ui, "紧凑", None, egui::Color32::WHITE);
                     ui.label("内容");
                 });
             if let Some(window) = default {

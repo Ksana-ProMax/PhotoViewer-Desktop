@@ -3099,6 +3099,7 @@ dependencies = [
  "ort",
  "rfd",
  "serde",
+ "serde_json",
  "windows",
  "windows-sys 0.61.2",
  "winres",

@@ -180,12 +180,20 @@ pub(super) fn apply_background_style(style: &mut egui::Style, bg: Background) {
     }
 }
 
-/// 自绘的紧凑标题栏：标题在左、关闭按钮在右，比 egui 默认标题栏略矮。
-pub(super) fn compact_title(ui: &mut egui::Ui, title: &str, fg: egui::Color32) -> bool {
+/// 自绘的紧凑标题栏：标题与副标题在左、关闭按钮在右，比 egui 默认标题栏略矮。
+pub(super) fn compact_title(
+    ui: &mut egui::Ui,
+    title: &str,
+    detail: Option<&str>,
+    fg: egui::Color32,
+) -> bool {
     let mut close = false;
     ui.horizontal(|ui| {
         ui.add_space(2.0);
         ui.label(title);
+        if let Some(detail) = detail {
+            ui.label(detail);
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icons::button(ui, Icon::Close, CLOSE_ICON_SIZE, fg, true).clicked() {
                 close = true;

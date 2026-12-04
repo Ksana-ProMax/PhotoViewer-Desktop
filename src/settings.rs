@@ -64,6 +64,13 @@ impl Background {
         let fg = self.foreground();
         Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 72)
     }
+
+    /// 对话区块的加深底色：在背景色基础上按比例压暗，深色背景也留出固定差值。
+    pub fn block_fill(self) -> Color32 {
+        let color = self.color();
+        let darken = |value: u8| value.saturating_sub(value / 100 * 15 + 6);
+        Color32::from_rgb(darken(color.r()), darken(color.g()), darken(color.b()))
+    }
 }
 
 /// OCR 文本框的颜色。
@@ -271,6 +278,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 加深底色必须比背景色更暗，且随各背景色变化。
+    #[test]
+    fn block_fill_is_darker_than_background() {
+        for bg in Background::ALL {
+            let base = bg.color();
+            let block = bg.block_fill();
+            assert!(
+                block.r() < base.r() && block.g() < base.g() && block.b() < base.b(),
+                "背景 {bg:?} 的区块底色应整体更暗"
+            );
+        }
+        assert_ne!(
+            Background::White.block_fill(),
+            Background::LightGray.block_fill(),
+            "不同背景色的加深底色应各不相同"
+        );
     }
 
     /// 背景色各有不同，且浅灰色已加入可选列表。

@@ -160,6 +160,7 @@ impl PhotoViewer {
                     self.anno_open = false;
                     self.color_open = false;
                     self.anno_shape = None;
+                    self.vlm_close();
                 }
             }
             let response = icons::button(
@@ -177,6 +178,7 @@ impl PhotoViewer {
                     self.edit_open = false;
                     self.anno_open = false;
                     self.anno_shape = None;
+                    self.vlm_close();
                 }
             }
             let response = icons::button(
@@ -193,9 +195,26 @@ impl PhotoViewer {
                     self.settings_open = false;
                     self.edit_open = false;
                     self.color_open = false;
+                    self.vlm_close();
                 } else {
                     // 收起注释窗口即结束注释模式。
                     self.anno_shape = None;
+                }
+            }
+            let response = icons::button(ui, Icon::Chat, icons::ICON_SIZE, fg, self.vlm_available())
+                .on_hover_text("与当前图片对话（AI 推理）");
+            if response.clicked() {
+                self.vlm_open = !self.vlm_open;
+                if self.vlm_open {
+                    // 浮动窗口都固定在右下角，同时打开会互相遮挡。
+                    self.settings_open = false;
+                    self.edit_open = false;
+                    self.anno_open = false;
+                    self.color_open = false;
+                    self.anno_shape = None;
+                    eprintln!("[ui] 打开 AI 对话窗口");
+                } else {
+                    self.vlm_close();
                 }
             }
             ui.separator();
@@ -208,6 +227,16 @@ impl PhotoViewer {
                     egui::ProgressBar::new(self.ocr_progress.clamp(0.0, 1.0))
                         .desired_width(120.0)
                         .text(self.ocr_stage.clone()),
+                );
+            }
+            // AI 模型加载中同样在状态栏显示进度条，样式与识别进度一致。
+            if self.vlm_loading {
+                ui.add_space(6.0);
+                ui.add(
+                    egui::ProgressBar::new(0.0)
+                        .animate(true)
+                        .desired_width(120.0)
+                        .text("正在加载模型"),
                 );
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -224,6 +253,7 @@ impl PhotoViewer {
                 self.anno_open = false;
                 self.color_open = false;
                 self.anno_shape = None;
+                self.vlm_close();
             }
         }
     }

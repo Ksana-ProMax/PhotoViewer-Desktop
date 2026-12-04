@@ -111,7 +111,7 @@ impl PhotoViewer {
                 egui::vec2(WINDOW_MARGIN, -(WINDOW_MARGIN + self.controls_height)),
             )
             .show(ctx, |ui| {
-                close_clicked = compact_title(ui, "图片信息", fg);
+                close_clicked = compact_title(ui, "图片信息", None, fg);
                 egui::Grid::new("info_grid")
                     .num_columns(2)
                     .spacing([10.0, 4.0])
