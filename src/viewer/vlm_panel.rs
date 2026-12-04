@@ -8,6 +8,10 @@ use crate::vlm::VlmEngine;
 impl PhotoViewer {
     /// VLM 是否可用：需要已打开的图片，视频模式不可用。
     pub(super) fn vlm_available(&self) -> bool {
+        // 向量计算期间不能用其它模型。
+        if self.embed_running {
+            return false;
+        }
         !self.video.has_video() && self.current_path.is_some()
     }
 
@@ -125,12 +129,24 @@ impl PhotoViewer {
         });
         self.vlm_prompt.clear();
         eprintln!("[vlm] 提交推理 token={token} 图片={}", path.display());
-        self.vlm_worker.infer(token, path, prompt);
+        self.vlm_worker.infer(
+            token,
+            path,
+            prompt,
+            self.model_paths().vlm(),
+            self.allow_cpu(),
+        );
     }
 
     /// 发送提问：只有 CPU 可推理时先要用户确认。
     fn vlm_send(&mut self) {
         if self.vlm_running {
+            return;
+        }
+        // 向量计算期间不能用其它模型。
+        if self.embed_running {
+            eprintln!("[vlm] 向量计算进行中，忽略提问");
+            self.status = Some("正在计算向量，暂不能提问".to_string());
             return;
         }
         let prompt = self.vlm_prompt.trim().to_string();
@@ -142,8 +158,12 @@ impl PhotoViewer {
             self.status = Some("没有可用的图片".to_string());
             return;
         };
-        // CPU 推理很慢，先确认再开始。
+        // CPU 推理很慢，先确认再开始；禁用 CPU 推理时直接拒绝并弹窗。
         if matches!(self.vlm_probe_backend(), Backend::Cpu) {
+            if !self.allow_cpu() {
+                self.refuse_cpu_inference("AI 对话");
+                return;
+            }
             self.vlm_pending = Some(prompt);
             return;
         }
@@ -168,6 +188,16 @@ impl PhotoViewer {
                     }
                     self.vlm_loading = false;
                     self.vlm_append_delta(&text);
+                    ctx.request_repaint();
+                }
+                vlm_worker::Msg::LoadFailed { token, error } => {
+                    if token != self.vlm_token {
+                        continue;
+                    }
+                    self.vlm_running = false;
+                    self.vlm_loading = false;
+                    self.vlm_error = Some(error.clone());
+                    self.report_model_error(error);
                     ctx.request_repaint();
                 }
                 vlm_worker::Msg::Done { token, result } => {
@@ -287,7 +317,10 @@ impl PhotoViewer {
                         .hint_text("描述你想问图片的问题…"),
                 );
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(!running, egui::Button::new("发送")).clicked() {
+                    if ui
+                        .add_enabled(!running && !self.embed_running, egui::Button::new("发送"))
+                        .clicked()
+                    {
                         send = true;
                     }
                     if ui.button("清空对话").clicked() {

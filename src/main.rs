@@ -11,12 +11,24 @@ mod annotation;
 mod colormix;
 mod console;
 mod editor;
+// SigLIP2 embedding 引擎：接口先行，UI 接入由后续改动完成。
+#[allow(dead_code)]
+mod embedding;
+// embedding 记录库：向量落盘与索引。
+// 查找与作废接口由相似度查找功能使用，先行落地。
+#[allow(dead_code)]
+mod embedding_store;
+// embedding 后台工作线程：引擎独占持有。
+// 文本向量接口由相似度查找功能使用，先行落地。
+#[allow(dead_code)]
+mod embedding_worker;
 mod gallery;
 mod geometry;
 mod histogram;
 mod histogram_worker;
 mod icons;
 mod loader;
+mod model_paths;
 mod ocr;
 mod ocr_cache;
 mod ocr_worker;

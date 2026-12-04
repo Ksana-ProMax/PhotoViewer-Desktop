@@ -6,7 +6,7 @@
 //! （tools/vlm_python/run_vlm.py）严格对齐，参数来源见 models/vlm_manifest.json。
 
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// 推理后端：GPU（Vulkan）优先，否则 CPU。
@@ -35,8 +35,6 @@ impl Backend {
 
 /// 解码参数：必须与 Python 基准逐项一致，否则贪心结果会分叉。
 struct DecodeConfig {
-    model_file: String,
-    mmproj_file: String,
     n_ctx: u32,
     n_batch: u32,
     n_ubatch: u32,
@@ -46,11 +44,9 @@ struct DecodeConfig {
 }
 
 impl DecodeConfig {
-    /// 从 models/vlm_manifest.json 读取；文件缺失时用与基准一致的默认值。
-    fn load(models_dir: &Path) -> Self {
+    /// 从清单目录里的 vlm_manifest.json 读取；文件缺失时用与基准一致的默认值。
+    fn load(manifest_dir: &Path) -> Self {
         let mut cfg = Self {
-            model_file: "LFM2.5-VL-450M-Q4_K_M.gguf".to_string(),
-            mmproj_file: "mmproj-LFM2.5-VL-450m-F16.gguf".to_string(),
             n_ctx: 4096,
             n_batch: 2048,
             n_ubatch: 512,
@@ -59,7 +55,7 @@ impl DecodeConfig {
                 "<|im_start|>user\n{media_marker}{text}<|im_end|>\n<|im_start|>assistant\n"
                     .to_string(),
         };
-        let path = models_dir.join("vlm_manifest.json");
+        let path = manifest_dir.join("vlm_manifest.json");
         let Ok(text) = std::fs::read_to_string(&path) else {
             eprintln!("[vlm] 未找到 {}，使用内置默认解码参数", path.display());
             return cfg;
@@ -68,12 +64,6 @@ impl DecodeConfig {
             eprintln!("[vlm] 解析 {} 失败，使用内置默认解码参数", path.display());
             return cfg;
         };
-        if let Some(name) = file_name_of(&json["model"]["file"]) {
-            cfg.model_file = name;
-        }
-        if let Some(name) = file_name_of(&json["mmproj"]["file"]) {
-            cfg.mmproj_file = name;
-        }
         if let Some(v) = json["runtime"]["n_ctx"].as_u64() {
             cfg.n_ctx = v as u32;
         }
@@ -99,33 +89,6 @@ impl DecodeConfig {
         );
         cfg
     }
-}
-
-/// 取 JSON 里文件路径的文件名部分。
-fn file_name_of(value: &serde_json::Value) -> Option<String> {
-    let raw = value.as_str()?;
-    Path::new(raw)
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-}
-
-/// 默认模型目录：exe 同级 models/ → 仓库根 models/ → 当前目录 models/。
-pub fn default_models_dir() -> PathBuf {
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        candidates.push(dir.join("models"));
-        // target/release/photo-viewer.exe → 上两级是仓库根目录。
-        if let Some(root) = dir.parent().and_then(|p| p.parent()) {
-            candidates.push(root.join("models"));
-        }
-    }
-    candidates.push(PathBuf::from("models"));
-    candidates
-        .into_iter()
-        .find(|dir| dir.join("LFM2.5-VL-450M-Q4_K_M.gguf").exists())
-        .unwrap_or_else(|| PathBuf::from("models"))
 }
 
 /// VLM 引擎：持有 llama.cpp 的模型、上下文与视觉投影上下文。
@@ -192,12 +155,12 @@ impl VlmEngine {
         Backend::Cpu
     }
 
-    /// 加载模型与视觉投影；backend 决定是否把层卸载到 GPU。
-    pub fn load(models_dir: &Path, backend: Backend) -> Result<Self, String> {
+    /// 按给定的模型与视觉投影文件加载；backend 决定是否把层卸载到 GPU。
+    pub fn load(files: &crate::model_paths::VlmFiles, backend: Backend) -> Result<Self, String> {
         let api = api::get()?;
-        let cfg = DecodeConfig::load(models_dir);
-        let model_path = models_dir.join(&cfg.model_file);
-        let mmproj_path = models_dir.join(&cfg.mmproj_file);
+        let cfg = DecodeConfig::load(&files.manifest_dir);
+        let model_path = files.model.clone();
+        let mmproj_path = files.mmproj.clone();
         for path in [&model_path, &mmproj_path] {
             if !path.exists() {
                 return Err(format!("缺少模型文件：{}", path.display()));

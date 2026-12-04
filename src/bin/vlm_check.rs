@@ -6,12 +6,15 @@
 // 校验工具只用到引擎的一部分接口。
 #![allow(dead_code)]
 
+#[path = "../model_paths.rs"]
+mod model_paths;
 #[path = "../vlm.rs"]
 mod vlm;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+use model_paths::ModelPaths;
 use vlm::{Backend, VlmEngine};
 
 /// 一条基准结果。
@@ -24,7 +27,7 @@ struct Reference {
 
 fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let models_dir = root.join("models");
+    let files = ModelPaths::defaults().vlm();
     let reference_path = root.join("tools/vlm_python/reference_outputs.json");
     let image_path = root.join("tools/benchmark image 4.png");
 
@@ -57,7 +60,7 @@ fn main() {
     let mut all_match = true;
     for backend in backends {
         eprintln!("\n===== 后端 {backend:?} =====");
-        let mut engine = match VlmEngine::load(&models_dir, backend.clone()) {
+        let mut engine = match VlmEngine::load(&files, backend.clone()) {
             Ok(engine) => engine,
             Err(err) => {
                 eprintln!("加载失败：{err}");

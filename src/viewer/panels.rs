@@ -3,12 +3,13 @@
 use super::*;
 use super::widgets::*;
 
+use super::model_panel::SettingsTab;
 use crate::colormix::{ColorMixer, HUE_RANGE};
 use crate::icons;
 use crate::settings::BoxColor;
 
 impl PhotoViewer {
-    /// 设置面板：背景色、缓存张数、控制栏显隐、缩放步进与图片内边距。
+    /// 设置面板：通用分页与模型相关分页。
     pub(super) fn settings_window(&mut self, ctx: &egui::Context) -> Option<egui::Rect> {
         if !self.settings_open {
             return None;
@@ -17,7 +18,8 @@ impl PhotoViewer {
         let fg = bg.foreground();
         let mut open = self.settings_open;
         let mut close_clicked = false;
-        let old = self.settings;
+        let mut clear_cache = false;
+        let old = self.settings.clone();
         let shown = egui::Window::new("设置")
             .open(&mut open)
             .resizable(false)
@@ -31,10 +33,24 @@ impl PhotoViewer {
             )
             .show(ctx, |ui| {
                 close_clicked = compact_title(ui, "设置", None, fg);
-                egui::Grid::new("settings_grid")
-                    .num_columns(2)
-                    .striped(true)
-                    .show(ui, |ui| {
+                // 分页：通用放原有设置项，模型相关放各模型文件的路径。
+                ui.horizontal(|ui| {
+                    for tab in SettingsTab::ALL {
+                        if ui
+                            .selectable_label(self.settings_tab == tab, tab.label())
+                            .clicked()
+                        {
+                            self.settings_tab = tab;
+                        }
+                    }
+                });
+                ui.separator();
+                match self.settings_tab {
+                    SettingsTab::General => {
+                        egui::Grid::new("settings_grid")
+                            .num_columns(2)
+                            .striped(true)
+                            .show(ui, |ui| {
                         ui.label("背景色");
                         egui::ComboBox::from_id_salt("background")
                             .selected_text(self.settings.background.label())
@@ -84,12 +100,68 @@ impl PhotoViewer {
                         ui.label("自动保存编辑");
                         ui.checkbox(&mut self.settings.auto_save_edit, "切换图片时保存未保存的编辑");
                         ui.end_row();
-                    });
+
+                        ui.label("向量库容量");
+                        stepper(
+                            ui,
+                            &mut self.settings.embed_db_cap,
+                            crate::settings::EMBED_CAP_MIN..=crate::settings::EMBED_CAP_MAX,
+                            100.0,
+                            "",
+                            fg,
+                        );
+                        ui.end_row();
+
+                        ui.label("自动计算向量");
+                        // 没有 GPU 时自动计算不可用：探测结果出来前也先锁着。
+                        let gpu_ready = self.embed_gpu == Some(true);
+                        let mut auto_embed = self.settings.auto_embed;
+                        let mut response = ui.add_enabled(
+                            gpu_ready,
+                            egui::Checkbox::new(&mut auto_embed, "打开图片时自动计算"),
+                        );
+                        if self.embed_gpu.is_none() {
+                            response = response.on_hover_text("正在检测 GPU 支持…");
+                        } else if !gpu_ready {
+                            response = response.on_hover_text("未检测到 GPU，无法自动计算向量");
+                        }
+                        if response.changed() {
+                            self.settings.auto_embed = auto_embed;
+                        }
+                        ui.end_row();
+
+                        ui.label("图片查询结果数量");
+                        stepper(
+                            ui,
+                            &mut self.settings.embed_top_k,
+                            crate::settings::EMBED_TOP_K_MIN..=crate::settings::EMBED_TOP_K_MAX,
+                            1.0,
+                            " 条",
+                            fg,
+                        );
+                        ui.end_row();
+                            });
+                        ui.separator();
+                        if ui
+                            .button("清除所有缓存")
+                            .on_hover_text("清除全部图片的向量缓存文件")
+                            .clicked()
+                        {
+                            clear_cache = true;
+                        }
+                    }
+                    SettingsTab::Models => self.model_settings_tab(ui),
+                }
             });
         if close_clicked {
             open = false;
         }
         self.settings_open = open;
+        if clear_cache {
+            self.request_clear_cache();
+        }
+        // 数值字段越界时钳制回合法范围。
+        self.settings.clamp();
         if self.settings != old {
             self.settings_dirty = true;
             eprintln!("[settings] 变更: {old:?} -> {:?}", self.settings);
@@ -102,6 +174,19 @@ impl PhotoViewer {
         if self.settings.ocr_cache_cap != old.ocr_cache_cap {
             eprintln!("[settings] ocr_cache_cap -> {}", self.settings.ocr_cache_cap);
             self.ocr_cache.set_cap(self.settings.ocr_cache_cap);
+        }
+        // 容量改动立刻生效：多出来的记录按最早入库淘汰。
+        if self.settings.embed_db_cap != old.embed_db_cap {
+            eprintln!(
+                "[settings] embed_db_cap -> {}",
+                self.settings.embed_db_cap
+            );
+            if let Some(store) = self.embed_store.as_mut()
+                && let Err(err) = store.set_cap(self.settings.embed_db_cap)
+            {
+                eprintln!("[embed] 调整记录库容量失败：{err}");
+                self.status = Some(err);
+            }
         }
         shown.map(|inner| inner.response.rect)
     }
@@ -210,7 +295,11 @@ impl PhotoViewer {
                         reset = true;
                     }
                     // RAW 不能重新编码：写回原图的入口禁用，只保留另存副本。
-                    let save_btn = ui.add_enabled(!is_raw, egui::Button::new("保存到原图"));
+                    // 向量计算期间同样禁用：覆盖原图会让已算出的向量失效。
+                    let save_btn = ui.add_enabled(
+                        !is_raw && !self.embed_running,
+                        egui::Button::new("保存到原图"),
+                    );
                     if save_btn.clicked() {
                         save = true;
                     }
@@ -220,6 +309,9 @@ impl PhotoViewer {
                 });
                 if is_raw {
                     ui.label("RAW 不能写回原图，保存结果写入同目录副本");
+                }
+                if self.embed_running {
+                    ui.label("正在计算向量，暂不能覆盖原图");
                 }
                 });
             });
@@ -313,7 +405,11 @@ impl PhotoViewer {
                         reset = true;
                     }
                     // RAW 不能重新编码：写回原图的入口禁用，只保留另存副本。
-                    let save_btn = ui.add_enabled(!is_raw, egui::Button::new("保存编辑"));
+                    // 向量计算期间同样禁用：覆盖原图会让已算出的向量失效。
+                    let save_btn = ui.add_enabled(
+                        !is_raw && !self.embed_running,
+                        egui::Button::new("保存编辑"),
+                    );
                     if save_btn.clicked() {
                         save = true;
                     }
@@ -323,6 +419,9 @@ impl PhotoViewer {
                 });
                 if is_raw {
                     ui.label("RAW 不能写回原图，保存结果写入同目录副本");
+                }
+                if self.embed_running {
+                    ui.label("正在计算向量，暂不能覆盖原图");
                 }
             });
 
@@ -444,7 +543,11 @@ impl PhotoViewer {
                             clear = true;
                         }
                         // RAW 不能重新编码：写回原图的入口禁用，只保留另存副本。
-                        let save_btn = ui.add_enabled(!is_raw, egui::Button::new("保存到原图"));
+                        // 向量计算期间同样禁用：覆盖原图会让已算出的向量失效。
+                        let save_btn = ui.add_enabled(
+                            !is_raw && !self.embed_running,
+                            egui::Button::new("保存到原图"),
+                        );
                         if save_btn.clicked() {
                             save = true;
                         }
@@ -454,6 +557,9 @@ impl PhotoViewer {
                     });
                     if is_raw {
                         ui.label("RAW 不能写回原图，保存结果写入同目录副本");
+                    }
+                    if self.embed_running {
+                        ui.label("正在计算向量，暂不能覆盖原图");
                     }
                 });
             });

@@ -414,6 +414,12 @@ impl PhotoViewer {
     /// 保存编辑结果并覆盖原图。
     pub(super) fn save_edits(&mut self) {
         perf_scope!("保存编辑");
+        // 向量计算期间不能覆盖原图：算出来的向量会与磁盘上的文件对不上。
+        if self.embed_running {
+            eprintln!("[edit] 向量计算进行中，拒绝覆盖原图");
+            self.status = Some("正在计算向量，暂不能覆盖原图".to_string());
+            return;
+        }
         let Some(path) = self.current_path.clone() else {
             return;
         };
@@ -480,6 +486,12 @@ impl PhotoViewer {
     /// 换图前处理未保存的编辑：按设置自动保存或放弃。
     pub(super) fn finish_edits(&mut self) {
         if !self.edit.is_modified() {
+            return;
+        }
+        // 向量计算期间不能覆盖原图：自动保存也要让路。
+        if self.embed_running {
+            eprintln!("[edit] 向量计算进行中，跳过自动保存");
+            self.discard_edits();
             return;
         }
         if self.settings.auto_save_edit {
@@ -576,6 +588,12 @@ impl PhotoViewer {
     /// 保存注释并覆盖原图：底图取当前编辑结果，注释就地绘制后写盘。
     pub(super) fn save_annotations(&mut self) {
         perf_scope!("保存注释");
+        // 向量计算期间不能覆盖原图：算出来的向量会与磁盘上的文件对不上。
+        if self.embed_running {
+            eprintln!("[anno] 向量计算进行中，拒绝覆盖原图");
+            self.status = Some("正在计算向量，暂不能覆盖原图".to_string());
+            return;
+        }
         if self.annotations.is_empty() {
             self.status = Some("没有需要保存的注释".to_string());
             return;
@@ -807,6 +825,10 @@ impl PhotoViewer {
                             self.source_id += 1;
                             // 首图已读完磁盘：这时才开始预取邻图。
                             self.prefetch_neighbors();
+                            // 打开图片后按设置自动计算向量。
+                            if let Some(path) = self.current_path.clone() {
+                                self.embed_auto_request(&path);
+                            }
                         }
                         Err(err) => {
                             // 失败原因写进日志，界面上只提示「图片加载失败」。
@@ -869,6 +891,18 @@ impl PhotoViewer {
                     self.ocr_stage = label;
                     ctx.request_repaint_after(POLL_INTERVAL);
                 }
+                ocr_worker::Msg::LoadFailed { token, error } => {
+                    if token != self.ocr_token {
+                        continue;
+                    }
+                    self.ocr_running = false;
+                    self.ocr_progress = 0.0;
+                    self.ocr_stage.clear();
+                    self.ocr_path = None;
+                    self.ocr_boxes.clear();
+                    self.report_model_error(error);
+                    ctx.request_repaint();
+                }
                 ocr_worker::Msg::Done { token, result } => {
                     if token != self.ocr_token {
                         continue;
@@ -920,6 +954,11 @@ impl PhotoViewer {
         if self.ocr_running {
             return;
         }
+        // 向量计算期间不能用其它模型：识别入口置灰，这里再挡一次。
+        if self.embed_running {
+            eprintln!("[ocr] 向量计算进行中，忽略识别请求");
+            return;
+        }
         // 视频：只识别暂停时的当前画面。
         if self.video.has_video() {
             self.run_video_ocr();
@@ -951,6 +990,11 @@ impl PhotoViewer {
             self.status = Some("图片尚未加载完成".to_string());
             return;
         };
+        // 禁用 CPU 推理时，没有 DirectML 就直接拒绝并弹窗。
+        if !self.allow_cpu() && !crate::ort_env::directml_available() {
+            self.refuse_cpu_inference("OCR 识别");
+            return;
+        };
 
         self.ocr_token += 1;
         self.ocr_running = true;
@@ -963,8 +1007,13 @@ impl PhotoViewer {
         // 记下发起时刻，用于在结果返回时算端到端耗时。
         self.ocr_started = Some(Instant::now());
         eprintln!("[ocr] 开始识别 {}", self.current_name());
-        self.ocr
-            .recognize(self.ocr_token, path, display.as_ref().clone());
+        self.ocr.recognize(
+            self.ocr_token,
+            path,
+            display.as_ref().clone(),
+            self.model_paths().ocr(),
+            self.allow_cpu(),
+        );
     }
 
     /// 识别视频当前帧：只在暂停时执行，结果不进缓存。
@@ -981,6 +1030,11 @@ impl PhotoViewer {
         let Some(path) = self.video.path() else {
             return;
         };
+        // 禁用 CPU 推理时，没有 DirectML 就直接拒绝并弹窗。
+        if !self.allow_cpu() && !crate::ort_env::directml_available() {
+            self.refuse_cpu_inference("OCR 识别");
+            return;
+        }
         self.ocr_token += 1;
         self.ocr_running = true;
         self.ocr_progress = 0.0;
@@ -992,8 +1046,13 @@ impl PhotoViewer {
         // 记下发起时刻，用于在结果返回时算端到端耗时。
         self.ocr_started = Some(Instant::now());
         eprintln!("[ocr] 开始识别视频当前帧");
-        self.ocr
-            .recognize(self.ocr_token, path, frame.as_ref().clone());
+        self.ocr.recognize(
+            self.ocr_token,
+            path,
+            frame.as_ref().clone(),
+            self.model_paths().ocr(),
+            self.allow_cpu(),
+        );
     }
 
     /// 收取视频解码线程的帧，并更新纹理。

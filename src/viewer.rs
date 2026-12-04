@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
@@ -12,10 +13,13 @@ use image::RgbaImage;
 use crate::annotation;
 use crate::colormix::Band;
 use crate::editor::{self, EditState};
+use crate::embedding_store::{self, EmbeddingStore};
+use crate::embedding_worker::EmbeddingWorker;
 use crate::histogram::Histogram;
 use crate::histogram_worker::HistogramWorker;
 use crate::icons;
 use crate::loader::Loader;
+use crate::model_paths::ModelPaths;
 use crate::ocr::TextBox;
 use crate::ocr_cache::OcrCache;
 use crate::ocr_worker;
@@ -27,8 +31,11 @@ use crate::vlm_worker::{self, VlmWorker};
 mod canvas;
 mod controls;
 mod core;
+mod embedding_panel;
 mod info;
+mod model_panel;
 mod panels;
+mod similar_panel;
 mod vlm_panel;
 mod widgets;
 
@@ -36,6 +43,12 @@ use widgets::apply_background_style;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod embedding_e2e_test;
+#[cfg(test)]
+mod similar_test;
+#[cfg(test)]
+mod similar_e2e_test;
 
 /// 目标尺寸稳定一段时间后才重建纹理，避免拖拽窗口时反复缩放。
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -105,6 +118,16 @@ pub struct PhotoViewer {
     status: Option<String>,
     settings: Settings,
     settings_open: bool,
+    /// 设置窗口当前分页。
+    settings_tab: model_panel::SettingsTab,
+    /// 默认位置解析出的模型文件路径：启动时算一次。
+    model_defaults: ModelPaths,
+    /// 待确认的清除缓存请求：值是将被清除的图片张数。
+    cache_clear_confirm: Option<usize>,
+    /// CPU 推理被拒时给用户看的说明。
+    cpu_refuse: Option<String>,
+    /// 模型无法使用时给用户看的错误。
+    model_error: Option<String>,
     /// 设置自上次落盘后是否被改动。
     settings_dirty: bool,
     /// 当前显示比例（动画值，100 表示原始像素 1:1）。
@@ -267,6 +290,64 @@ pub struct PhotoViewer {
     vlm_backend: Option<Backend>,
     /// 待确认的提问：CPU 推理确认后才提交。
     vlm_pending: Option<String>,
+    /// 向量计算后台线程。
+    embed_worker: EmbeddingWorker,
+    /// 向量记录库：首次使用时才打开。
+    embed_store: Option<EmbeddingStore>,
+    /// 向量记录库的存储目录。
+    embed_store_dir: PathBuf,
+    /// GPU 可用性探测线程的回传。
+    embed_gpu_rx: Option<Receiver<bool>>,
+    /// GPU 可用性：None 表示还在探测。
+    embed_gpu: Option<bool>,
+    /// 向量计算令牌，用于丢弃过期结果。
+    embed_token: u64,
+    /// 当前是否有向量计算在途。
+    embed_running: bool,
+    /// 当前任务是否为批量。
+    embed_batch: bool,
+    /// 当前任务的进度。
+    embed_progress: f32,
+    /// 当前任务的阶段描述。
+    embed_stage: String,
+    /// 待处理的计算请求。
+    embed_pending: Option<EmbedRequest>,
+    /// 批量任务待确认的图片列表。
+    embed_batch_confirm: Option<Vec<PathBuf>>,
+    /// 自动计算的待办路径：等 OCR/VLM 结束后再算。
+    embed_auto_pending: Option<PathBuf>,
+    /// 文本向量计算的令牌：与图片计算分开，互不影响。
+    embed_text_token: u64,
+    /// 最近一次文本向量计算的结果。
+    embed_text_vector: Option<Vec<f32>>,
+    /// 相似度查找窗口是否打开。
+    similar_open: bool,
+    /// 相似度查找的文本输入。
+    similar_text: String,
+    /// 待处理的检索请求：等 GPU 探测或 CPU 确认。
+    similar_pending: Option<similar_panel::SimilarRequest>,
+    /// 检索令牌：用于丢弃过期结果。
+    similar_token: u64,
+    /// 临时向量请求的令牌。
+    similar_vector_token: u64,
+    /// 临时向量请求的序号。
+    similar_vector_seq: u64,
+    /// 是否有检索任务在途。
+    similar_running: bool,
+    /// 文本向量是否在等待返回。
+    similar_waiting_text: bool,
+    /// 后台检索线程回传的消息。
+    similar_rx: Option<Receiver<(u64, similar_panel::SearchMsg)>>,
+    /// 当前检索阶段：决定搜索栏与栏下的提示。
+    similar_stage: Option<similar_panel::SearchStage>,
+    /// 扫描取消标志：关闭窗口时让扫描停下。
+    similar_cancel: Option<Arc<AtomicBool>>,
+    /// 当前结果列表。
+    similar_results: Vec<similar_panel::SimilarRow>,
+    /// 库内记录数：用于大库提示。
+    similar_db_len: usize,
+    /// 查找窗口里的提示信息。
+    similar_status: Option<String>,
 }
 
 /// 把秒数格式化成 mm:ss，超过一小时带小时位。
@@ -299,6 +380,15 @@ enum SwitchIntent {
     Open(PathBuf),
 }
 
+/// 待处理的向量计算请求：等 GPU 探测结果或等用户确认。
+#[derive(Clone)]
+enum EmbedRequest {
+    /// 单张图片。
+    Single(PathBuf),
+    /// 批量：一组图片。
+    Batch(Vec<PathBuf>),
+}
+
 impl PhotoViewer {
     /// 仅测试使用：自带一个解码器。
     #[cfg(test)]
@@ -329,6 +419,11 @@ impl PhotoViewer {
             status: None,
             settings: Settings::default(),
             settings_open: false,
+            settings_tab: model_panel::SettingsTab::General,
+            model_defaults: ModelPaths::defaults(),
+            cache_clear_confirm: None,
+            cpu_refuse: None,
+            model_error: None,
             settings_dirty: false,
             zoom: 100.0,
             zoom_target: 100.0,
@@ -344,7 +439,7 @@ impl PhotoViewer {
             view_image_size: egui::Vec2::ZERO,
             ppp: 1.0,
             fit_overflow: [false, false],
-            ocr: ocr_worker::OcrWorker::spawn(ocr_worker::default_model_dir()),
+            ocr: ocr_worker::OcrWorker::spawn(),
             ocr_cache: OcrCache::new(crate::ocr_cache::DEFAULT_CACHE_CAP),
             ocr_running: false,
             ocr_progress: 0.0,
@@ -399,7 +494,7 @@ impl PhotoViewer {
             histogram_token: 0,
             histogram_worker: HistogramWorker::spawn(),
             vlm_open: false,
-            vlm_worker: VlmWorker::spawn(vlm_worker::default_model_dir()),
+            vlm_worker: VlmWorker::spawn(),
             vlm_token: 0,
             vlm_running: false,
             vlm_loading: false,
@@ -410,6 +505,35 @@ impl PhotoViewer {
             vlm_error: None,
             vlm_backend: None,
             vlm_pending: None,
+            embed_worker: EmbeddingWorker::spawn(),
+            embed_store: None,
+            embed_store_dir: embedding_store::default_store_dir(),
+            embed_gpu_rx: Some(embedding_panel::spawn_gpu_probe()),
+            embed_gpu: None,
+            embed_token: 0,
+            embed_running: false,
+            embed_batch: false,
+            embed_progress: 0.0,
+            embed_stage: String::new(),
+            embed_pending: None,
+            embed_batch_confirm: None,
+            embed_auto_pending: None,
+            embed_text_token: 0,
+            embed_text_vector: None,
+            similar_open: false,
+            similar_text: String::new(),
+            similar_pending: None,
+            similar_token: 0,
+            similar_vector_token: similar_panel::VECTOR_TOKEN_BASE,
+            similar_vector_seq: 0,
+            similar_running: false,
+            similar_waiting_text: false,
+            similar_rx: None,
+            similar_stage: None,
+            similar_cancel: None,
+            similar_results: Vec::new(),
+            similar_db_len: 0,
+            similar_status: None,
         }
     }
 
@@ -449,6 +573,18 @@ impl PhotoViewer {
 impl PhotoViewer {
     /// 方向键与 PageUp/PageDown 切换图片。
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        // Ctrl+E：计算当前图片的向量。输入框里打字时不触发。
+        if !ctx.egui_wants_keyboard_input()
+            && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::E))
+        {
+            self.request_embed_single();
+        }
+        // Ctrl+F：打开或关闭相似度查找窗口。
+        if !ctx.egui_wants_keyboard_input()
+            && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::F))
+        {
+            self.toggle_similar_window();
+        }
         // 视频模式：空格切换播放/暂停，方向键不换图。
         if self.video.has_video() {
             if !self.settings_open
@@ -518,6 +654,8 @@ impl eframe::App for PhotoViewer {
         self.poll_video(&ctx);
         self.poll_ocr(&ctx);
         self.poll_vlm(&ctx);
+        self.poll_embed(&ctx);
+        self.poll_similar(&ctx);
         self.poll_editor();
         self.poll_histogram();
         self.handle_shortcuts(&ctx);
@@ -546,6 +684,13 @@ impl eframe::App for PhotoViewer {
         self.ocr_popup(&ctx);
         self.vlm_panel(&ctx);
         self.vlm_cpu_confirm(&ctx);
+        self.similar_panel(&ctx);
+        self.similar_cpu_confirm(&ctx);
+        self.embed_cpu_confirm(&ctx);
+        self.embed_batch_confirm(&ctx);
+        self.cache_clear_confirm_modal(&ctx);
+        self.cpu_refuse_modal(&ctx);
+        self.model_error_modal(&ctx);
         // 换图确认框最后画，保证盖在其它浮动窗口之上。
         self.switch_confirm(&ctx);
 

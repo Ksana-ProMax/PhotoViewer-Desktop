@@ -63,7 +63,7 @@ impl PhotoViewer {
         self.main_row(ui);
     }
 
-    /// 控制栏第二排：预留给冷门功能，目前只有查看信息。
+    /// 控制栏第二排：冷门功能位（查看信息、计算向量、批量计算向量）。
     pub(super) fn secondary_row(&mut self, ui: &mut egui::Ui) {
         let fg = self.settings.background.foreground();
         // 固定高度：展开后控制栏明显变成两行，给冷门功能留好位置。
@@ -72,6 +72,29 @@ impl PhotoViewer {
                 .on_hover_text("查看信息");
             if response.clicked() {
                 self.toggle_info_window();
+            }
+            // 单张计算：没有图片或别的模型在跑时置灰。
+            let enabled = self.embed_available();
+            let tip = match self.embed_block_reason() {
+                Some(reason) => format!("{reason}，暂不能计算向量"),
+                None => "计算当前图片向量（Ctrl+E）".to_string(),
+            };
+            let response = icons::button(ui, Icon::Vector, icons::ICON_SIZE, fg, enabled)
+                .on_hover_text(tip);
+            if response.clicked() {
+                self.request_embed_single();
+            }
+            // 批量计算：当前文件夹里的所有图片。
+            let response = icons::button(ui, Icon::VectorAll, icons::ICON_SIZE, fg, enabled)
+                .on_hover_text("为当前文件夹里的所有图片计算向量");
+            if response.clicked() {
+                self.request_embed_batch();
+            }
+            // 相似度查找：按文字或当前图片找相似图片。
+            let response = icons::button(ui, Icon::Search, icons::ICON_SIZE, fg, self.similar_available())
+                .on_hover_text("相似度查找（Ctrl+F）");
+            if response.clicked() {
+                self.toggle_similar_window();
             }
         });
     }
@@ -142,7 +165,9 @@ impl PhotoViewer {
             ui.separator();
             // 视频播放中不能识别，暂停后可识别当前画面。
             let response = icons::button(ui, Icon::TextScan, icons::ICON_SIZE, fg, self.ocr_available())
-                .on_hover_text(if is_video {
+                .on_hover_text(if self.embed_running {
+                    "正在计算向量，暂不能识别"
+                } else if is_video {
                     "识别视频当前画面（需先暂停）"
                 } else {
                     "识别图片中的文字"
@@ -202,7 +227,11 @@ impl PhotoViewer {
                 }
             }
             let response = icons::button(ui, Icon::Chat, icons::ICON_SIZE, fg, self.vlm_available())
-                .on_hover_text("与当前图片对话（AI 推理）");
+                .on_hover_text(if self.embed_running {
+                    "正在计算向量，暂不能对话"
+                } else {
+                    "与当前图片对话（AI 推理）"
+                });
             if response.clicked() {
                 self.vlm_open = !self.vlm_open;
                 if self.vlm_open {
@@ -239,6 +268,18 @@ impl PhotoViewer {
                         .text("正在加载模型"),
                 );
             }
+            // 向量计算进度同样在状态栏显示，可随时取消。
+            if self.embed_running {
+                ui.add_space(6.0);
+                ui.add(
+                    egui::ProgressBar::new(self.embed_progress.clamp(0.0, 1.0))
+                        .desired_width(120.0)
+                        .text(self.embed_stage.clone()),
+                );
+                if ui.button("取消").clicked() {
+                    self.embed_cancel();
+                }
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let response = icons::button(ui, Icon::Settings, icons::ICON_SIZE, fg, true)
                     .on_hover_text("设置");
@@ -260,6 +301,10 @@ impl PhotoViewer {
 
     /// OCR 是否可用：视频只在暂停时识别当前画面，图片随列表状态决定。
     pub(super) fn ocr_available(&self) -> bool {
+        // 向量计算期间不能用其它模型。
+        if self.embed_running {
+            return false;
+        }
         if self.video.has_video() {
             self.video.frame().is_some() && !self.video.is_playing()
         } else {

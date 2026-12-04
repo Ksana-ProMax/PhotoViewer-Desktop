@@ -51,6 +51,8 @@ pub struct OcrEngine {
     det_gpu: Arc<Mutex<Option<Session>>>,
     /// DirectML 运行期失败后置位，不再重试 GPU。
     det_gpu_disabled: bool,
+    /// 是否允许回退 CPU：禁用时 GPU 检测不可用直接报错。
+    allow_cpu: bool,
     /// 是否已经打印过"检测走 GPU"，避免每次识别都刷日志。
     det_gpu_logged: bool,
     rec: Session,
@@ -58,17 +60,20 @@ pub struct OcrEngine {
 }
 
 impl OcrEngine {
-    /// 从模型目录加载引擎。目录需包含 det.onnx、rec.onnx、dict.txt。
-    pub fn load(model_dir: &Path) -> Result<Self, String> {
+    /// 按给定的三个文件加载引擎；allow_cpu=false 时没有 DirectML 直接拒绝。
+    pub fn load(files: &crate::model_paths::OcrFiles, allow_cpu: bool) -> Result<Self, String> {
         perf_scope!("OCR 引擎加载");
         let started = std::time::Instant::now();
-        let det_path = model_dir.join("det.onnx");
-        let rec_path = model_dir.join("rec.onnx");
-        let dict_path = model_dir.join("dict.txt");
+        let det_path = files.det.clone();
+        let rec_path = files.rec.clone();
+        let dict_path = files.dict.clone();
         for path in [&det_path, &rec_path, &dict_path] {
             if !path.exists() {
                 return Err(format!("缺少模型文件：{}", path.display()));
             }
+        }
+        if !allow_cpu && !crate::ort_env::directml_available() {
+            return Err("已禁用 CPU 推理，而当前没有可用的 GPU 推理后端".to_string());
         }
 
         let env = crate::ort_env::shared()?.clone();
@@ -102,7 +107,16 @@ impl OcrEngine {
         // 检测优先走 DirectML：D3D12 设备初始化要几百毫秒，放后台线程创建，
         // 首次识别先用 CPU，等 GPU 会话就绪后再自动切换。
         let det_gpu = Arc::new(Mutex::new(None));
-        {
+        if !allow_cpu {
+            // 禁用 CPU 推理时没有兜底：DirectML 会话必须当场就绪。
+            let session = build_directml_session(&env, &det_path);
+            if session.is_none() {
+                return Err("已禁用 CPU 推理，而 DirectML 检测会话创建失败".to_string());
+            }
+            if let Ok(mut guard) = det_gpu.lock() {
+                *guard = session;
+            }
+        } else {
             let slot = Arc::clone(&det_gpu);
             let path = det_path.clone();
             let env = env.clone();
@@ -118,6 +132,7 @@ impl OcrEngine {
             det,
             det_gpu,
             det_gpu_disabled: false,
+            allow_cpu,
             det_gpu_logged: false,
             rec,
             dict,
@@ -194,11 +209,16 @@ impl OcrEngine {
             };
             let out = match gpu_out {
                 Some(out) => out,
-                None => self
-                    .det
-                    .run(ort::inputs!["x" => TensorRef::from_array_view(&det_in)
-                        .map_err(|e| format!("构造检测输入失败：{e}"))?])
-                    .map_err(|e| format!("检测推理失败：{e}"))?,
+                None => {
+                    // 禁用 CPU 推理时不允许悄悄退回 CPU 检测。
+                    if !self.allow_cpu {
+                        return Err("GPU 检测不可用，且已禁用 CPU 推理".to_string());
+                    }
+                    self.det
+                        .run(ort::inputs!["x" => TensorRef::from_array_view(&det_in)
+                            .map_err(|e| format!("构造检测输入失败：{e}"))?])
+                        .map_err(|e| format!("检测推理失败：{e}"))?
+                }
             };
             let infer_ms = infer_started.elapsed().as_millis();
             let (shape, prob) = out[0]

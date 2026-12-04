@@ -33,6 +33,12 @@ pub enum Icon {
     Info,
     /// 对话气泡。
     Chat,
+    /// 特征向量：方框里的点阵。
+    Vector,
+    /// 批量特征向量：叠在一起的两个方框。
+    VectorAll,
+    /// 放大镜：相似度查找。
+    Search,
 }
 
 /// 图标外框尺寸（点）。
@@ -64,6 +70,9 @@ impl Icon {
             Icon::Pause => pause(painter, center, size, color),
             Icon::Info => info(painter, center, size, color),
             Icon::Chat => chat(painter, center, size, color),
+            Icon::Vector => vector(painter, center, size, color),
+            Icon::VectorAll => vector_all(painter, center, size, color),
+            Icon::Search => search(painter, center, size, color),
         }
     }
 }
@@ -545,6 +554,72 @@ fn chat(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
     painter.add(egui::Shape::line_segment([tail_tip, tail_end], Stroke::new(w, color)));
 }
 
+/// 特征向量：方框里的一组特征点。
+fn vector(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size;
+    let body = egui::Rect::from_min_max(
+        egui::pos2(center.x - 0.34 * s, center.y - 0.30 * s),
+        egui::pos2(center.x + 0.34 * s, center.y + 0.30 * s),
+    );
+    painter.rect_stroke(
+        body,
+        CornerRadius::same(3),
+        Stroke::new(stroke_of(s), color),
+        egui::StrokeKind::Middle,
+    );
+    // 3×3 特征点。
+    for row in 0..3 {
+        for col in 0..3 {
+            let point = egui::pos2(
+                body.left() + (col as f32 + 0.5) * body.width() / 3.0,
+                body.top() + (row as f32 + 0.5) * body.height() / 3.0,
+            );
+            painter.circle_filled(point, 0.045 * s, color);
+        }
+    }
+}
+
+/// 批量特征向量：两个错开的方框，表示一批图片。
+fn vector_all(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size;
+    let w = stroke_of(s);
+    let back = egui::Rect::from_min_max(
+        egui::pos2(center.x - 0.38 * s, center.y - 0.32 * s),
+        egui::pos2(center.x + 0.14 * s, center.y + 0.20 * s),
+    );
+    let front = egui::Rect::from_min_max(
+        egui::pos2(center.x - 0.14 * s, center.y - 0.20 * s),
+        egui::pos2(center.x + 0.38 * s, center.y + 0.32 * s),
+    );
+    painter.rect_stroke(back, CornerRadius::same(3), Stroke::new(w, color), egui::StrokeKind::Middle);
+    painter.rect_stroke(front, CornerRadius::same(3), Stroke::new(w, color), egui::StrokeKind::Middle);
+    for row in 0..2 {
+        for col in 0..2 {
+            let point = egui::pos2(
+                front.left() + (col as f32 + 0.5) * front.width() / 2.0,
+                front.top() + (row as f32 + 0.5) * front.height() / 2.0,
+            );
+            painter.circle_filled(point, 0.04 * s, color);
+        }
+    }
+}
+
+/// 放大镜：镜圈加手柄，表示按内容查找。
+fn search(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size;
+    let w = stroke_of(s);
+    let radius = 0.24 * s;
+    let lens = center - egui::vec2(0.07 * s, 0.07 * s);
+    painter.circle_stroke(lens, radius, Stroke::new(w, color));
+    painter.add(egui::Shape::line_segment(
+        [
+            lens + egui::vec2(radius * 0.72, radius * 0.72),
+            center + egui::vec2(0.33 * s, 0.33 * s),
+        ],
+        Stroke::new(w, color),
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,6 +650,8 @@ mod tests {
             Icon::Pause,
             Icon::Info,
             Icon::Chat,
+            Icon::Vector,
+            Icon::VectorAll,
         ];
         let ctx = egui::Context::default();
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {

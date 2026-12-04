@@ -35,6 +35,13 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = [
 ndarray = "0.17"
 # VLM 清单（models/vlm_manifest.json）解析：与 Python 基准对齐解码参数。
 serde_json = "1"
+# SigLIP2 分词：tokenizers crate 与 HuggingFace fast tokenizer 同源，token id 完全一致。
+# 关掉默认特性（onig/esaxx_fast/progressbar/http），避免引入 C 依赖与多余编译产物。
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+# 原图 MD5：用来判断向量记录是否仍与磁盘上的原图一致。
+md-5 = "0.10"
+# fp16：向量按半精度落盘省一半空间，读出时还原成 f32。
+half = "2"
 
 # 控制台句柄 API：GUI 子系统下接管 stderr，把 eprintln! 落到日志文件。
 # 该版本已由 eframe 间接引入，不产生额外下载。

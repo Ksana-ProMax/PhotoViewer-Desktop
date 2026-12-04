@@ -9,6 +9,7 @@
 
 use image::RgbaImage;
 
+use crate::model_paths::ModelPaths;
 use crate::ocr::OcrEngine;
 use crate::ocr_worker::{self, Msg};
 
@@ -56,7 +57,8 @@ fn recognize_runs_end_to_end_with_real_models() {
         eprintln!("跳过：未找到模型目录 {}", dir.display());
         return;
     }
-    let mut engine = OcrEngine::load(&dir).expect("加载模型失败");
+    let files = ModelPaths::defaults().ocr();
+    let mut engine = OcrEngine::load(&files, true).expect("加载模型失败");
 
     // 指定了真实图片时验证识别准确率，否则用合成图验证链路。
     let (image, expected) = match std::env::var("PV_OCR_TEST_IMAGE") {
@@ -132,8 +134,14 @@ fn worker_thread_completes_recognition_task() {
         .unwrap_or_else(|e| panic!("打开测试图片失败 {image_path}: {e}"))
         .to_rgba8();
 
-    let worker = ocr_worker::OcrWorker::spawn(dir);
-    worker.recognize(1, std::path::PathBuf::from(&image_path), image);
+    let worker = ocr_worker::OcrWorker::spawn();
+    worker.recognize(
+        1,
+        std::path::PathBuf::from(&image_path),
+        image,
+        ModelPaths::defaults().ocr(),
+        true,
+    );
 
     // 应陆续收到进度消息，最后是完成消息。
     let mut progress_count = 0usize;
@@ -146,6 +154,7 @@ fn worker_thread_completes_recognition_task() {
                 last_fraction = fraction;
                 progress_count += 1;
             }
+            Ok(Msg::LoadFailed { error, .. }) => panic!("模型应可加载：{error}"),
             Ok(Msg::Done { token, result: r }) => {
                 assert_eq!(token, 1);
                 result = Some(r);

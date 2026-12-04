@@ -2972,4 +2972,171 @@ fn histogram_is_recomputed_when_content_changes() {    let mut app = PhotoViewer
         app.histogram_pending_key, first,
         "内容变了应重新统计直方图"
     );
+}/// 向量计算入口在别的模型运行时不可用。
+#[test]
+fn embedding_entry_is_disabled_while_other_model_runs() {
+    let mut app = PhotoViewer::new();
+    app.current_path = Some(PathBuf::from("a.png"));
+    assert!(app.embed_available(), "没有其它任务时应能计算向量");
+
+    app.ocr_running = true;
+    assert!(!app.embed_available(), "识别进行中不应能计算向量");
+    app.ocr_running = false;
+
+    app.vlm_running = true;
+    assert!(!app.embed_available(), "AI 推理进行中不应能计算向量");
+    app.vlm_running = false;
+
+    app.vlm_loading = true;
+    assert!(!app.embed_available(), "模型加载中不应能计算向量");
+}
+
+/// 计算向量期间不能调用其它模型。
+#[test]
+fn other_models_are_disabled_while_embedding() {
+    let mut app = PhotoViewer::new();
+    app.current_path = Some(PathBuf::from("a.png"));
+    assert!(app.ocr_available(), "平时应能识别");
+    assert!(app.vlm_available(), "平时应能对话");
+
+    app.embed_running = true;
+    assert!(!app.ocr_available(), "计算向量期间不应能识别");
+    assert!(!app.vlm_available(), "计算向量期间不应能对话");
+}
+
+/// 计算向量期间不能覆盖原图：按钮禁用，直接调用保存也要挡住。
+#[test]
+fn saving_to_original_is_refused_while_embedding() {
+    let dir = edit_fixture("photo-viewer-embed-save-test");
+    let mut app = opened_app(&dir);
+    app.edit.scale = Some(50);
+    app.embed_running = true;
+    app.edit_open = true;
+
+    let mut ui = EditWindowUi::new();
+    ui.click(&mut app, "保存到原图");
+    let saved = image::open(dir.join("a.png")).unwrap().to_rgba8();
+    assert_eq!(
+        (saved.width(), saved.height()),
+        (8, 4),
+        "计算向量期间原图不应被改写"
+    );
+
+    // 直接调用保存同样被挡住。
+    app.save_edits();
+    let saved = image::open(dir.join("a.png")).unwrap().to_rgba8();
+    assert_eq!(
+        (saved.width(), saved.height()),
+        (8, 4),
+        "计算向量期间原图不应被改写"
+    );
+    assert!(app.edit.is_modified(), "未保存的修改应保留");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 存储目录不可写时不开始计算：算完也存不下。
+#[test]
+fn embedding_is_skipped_without_write_permission() {
+    let dir = std::env::temp_dir().join("photo-viewer-embed-perm-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocked = dir.join("blocked");
+    std::fs::write(&blocked, b"x").unwrap();
+
+    let mut app = PhotoViewer::new();
+    app.current_path = Some(dir.join("a.png"));
+    app.embed_store_dir = blocked;
+    app.request_embed_single();
+
+    assert!(!app.embed_running, "没有写权限时不应开始计算");
+    assert!(app.embed_pending.is_none(), "不应留下待处理的请求");
+    assert!(
+        app.status.is_some_and(|status| status.contains("无法保存向量")),
+        "应提示存不下向量"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 自动计算要等识别结束后再开始，不打断正在跑的识别。
+#[test]
+fn auto_embedding_waits_for_running_model() {
+    let dir = std::env::temp_dir().join("photo-viewer-embed-auto-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocked = dir.join("blocked");
+    std::fs::write(&blocked, b"x").unwrap();
+
+    let mut app = PhotoViewer::new();
+    // 存储目录不可写：即使排到队也不会真的启动计算。
+    app.embed_store_dir = blocked;
+    app.embed_gpu = Some(true);
+    app.embed_auto_pending = Some(dir.join("a.png"));
+
+    app.ocr_running = true;
+    app.maybe_start_auto_embed();
+    assert!(!app.embed_running, "识别进行中不应启动自动计算");
+    assert!(app.embed_auto_pending.is_some(), "识别进行中应继续排队");
+
+    // 识别结束后才开始处理队列。
+    app.ocr_running = false;
+    app.maybe_start_auto_embed();
+    assert!(app.embed_auto_pending.is_none(), "识别结束后应开始处理队列");
+    assert!(!app.embed_running, "存储不可写时不应真正开始计算");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 跑一帧 CPU 确认框，返回这一帧里各按钮文字的位置。
+fn cpu_confirm_frame(
+    ctx: &egui::Context,
+    input: &egui::RawInput,
+    app: &mut PhotoViewer,
+) -> Vec<(String, egui::Pos2)> {
+    let output = ctx.run_pass(input.clone(), |ctx| app.embed_cpu_confirm(ctx));
+    let buttons = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => Some((text.galley.job.text.clone(), text.pos)),
+            _ => None,
+        })
+        .collect();
+    output.drop_without_applying_deltas();
+    buttons
+}
+
+/// 没有 GPU 时要先确认：取消就不开始计算。
+#[test]
+fn cpu_confirm_cancel_drops_the_request() {
+    let mut app = PhotoViewer::new();
+    app.current_path = Some(PathBuf::from("a.png"));
+    app.embed_gpu = Some(false);
+    app.request_embed_single();
+    assert!(app.embed_pending.is_some(), "应等待用户确认");
+    assert!(!app.embed_running, "确认前不应开始计算");
+
+    let ctx = egui::Context::default();
+    ctx.set_fonts(egui::FontDefinitions::empty());
+    let mut input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1000.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    let mut pos = None;
+    for _ in 0..3 {
+        pos = cpu_confirm_frame(&ctx, &input, &mut app)
+            .into_iter()
+            .find(|(text, _)| text == "取消")
+            .map(|(_, pos)| pos);
+    }
+    let pos = pos.expect("确认框应有取消按钮");
+    input.events.clear();
+    input.events.push(pointer_button(pos, true));
+    input.events.push(pointer_button(pos, false));
+    cpu_confirm_frame(&ctx, &input, &mut app);
+
+    assert!(app.embed_pending.is_none(), "取消后不应留下待处理的请求");
+    assert!(!app.embed_running, "取消后不应开始计算");
 }
