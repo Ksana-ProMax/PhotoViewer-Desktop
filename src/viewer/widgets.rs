@@ -180,6 +180,11 @@ pub(super) fn apply_background_style(style: &mut egui::Style, bg: Background) {
     }
 }
 
+/// 设置项标签是否命中搜索词：标签包含搜索词即命中，忽略大小写；query 需已转小写。
+pub(super) fn label_hit(label: &str, query: &str) -> bool {
+    query.is_empty() || label.to_lowercase().contains(query)
+}
+
 /// 自绘的紧凑标题栏：标题与副标题在左、关闭按钮在右，比 egui 默认标题栏略矮。
 pub(super) fn compact_title(
     ui: &mut egui::Ui,

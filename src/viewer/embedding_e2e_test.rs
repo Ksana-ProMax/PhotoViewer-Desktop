@@ -1,6 +1,6 @@
 //! 集成测试：用项目内的真实 SigLIP2 模型跑通「打开图片 → 算向量 → 入库」全流程。
 //!
-//! 需要 `models/siglip2-onnx/` 目录下存在 vision_fp16.onnx 等模型文件。
+//! 需要 `models/siglip2-large-patch16-384/` 目录下存在 vision_fp16.onnx 等模型文件。
 //! 模型缺失时该测试自动跳过，避免在没有模型的机器上失败。
 
 use std::path::{Path, PathBuf};
@@ -154,6 +154,42 @@ fn embedding_batch_stores_records_with_real_model() {
     assert!(store.contains_path(&paths[2]), "最新的记录应保留");
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 相机 RAW 也能算向量：真实模型 + 仓库里的索尼样张；样张或模型缺失时跳过。
+#[test]
+fn embedding_raw_sample_produces_vector() {
+    let files = crate::model_paths::ModelPaths::defaults().embed();
+    if !files.vision_gpu.exists() {
+        eprintln!("跳过：未找到视觉塔模型 {}", files.vision_gpu.display());
+        return;
+    }
+    let sample = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tools")
+        .join("Sony - ILCE-7CM2 - 14bit (4_3).ARW");
+    if !sample.exists() {
+        eprintln!("跳过：样张不存在 {}", sample.display());
+        return;
+    }
+
+    let worker = EmbeddingWorker::spawn();
+    worker.embed_image(9, sample.clone(), true, true, files);
+    let record = wait_for_image(&worker, 9)
+        .expect("RAW 计算应有结果")
+        .expect("RAW 计算应成功");
+    assert_eq!(record.vector.len(), EMBED_DIM, "向量维度应为 {EMBED_DIM}");
+    assert!(
+        record.width >= 6000 && record.height >= 4000,
+        "尺寸应取自显影结果：{}x{}",
+        record.width,
+        record.height
+    );
+    let norm: f32 = record.vector.iter().map(|v| v * v).sum::<f32>().sqrt();
+    assert!((norm - 1.0).abs() < 1e-3, "向量应已归一化：{norm}");
+    assert!(
+        embedding_store::record_matches_file(&record),
+        "RAW 记录应与磁盘文件一致"
+    );
 }
 
 /// 文本向量：维度正确且已归一化。

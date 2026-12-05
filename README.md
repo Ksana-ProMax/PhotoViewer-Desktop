@@ -34,9 +34,11 @@ RAW 无法重新编码，因此打开 RAW 时各面板里「写回原图」的�
 
 - Windows 10 / 11 x64
 - Rust 2024 edition（构建用）
-- `models/` 目录（**不入库**，需自行准备）：
-  - OCR 模型：`det.onnx`、`rec.onnx`、`dict.txt`，来自 PaddleOCR 官方 PP-OCRv5 导出。
-  - 缺少时识别功能不可用，其余功能照常可用。
+- `models/` 目录（**不入库**，需自行准备），按模型分子目录：
+  - `paddleocr/`：OCR 模型 `det.onnx`、`rec.onnx`、`dict.txt`，来自 PaddleOCR 官方 PP-OCRv5 导出。
+  - `LFM2.5-VL/`：AI 对话模型 `LFM2.5-VL-450M-Q4_K_M.gguf`、`mmproj-LFM2.5-VL-450m-F16.gguf` 与解码参数 `vlm_manifest.json`。
+  - `siglip2-large-patch16-384/`：向量模型 `vision_fp16.onnx`、`text_fp16.onnx`、`tokenizer.json`、`manifest.json`；同目录可并存转换用的 safetensors 源模型，release 暂存与打包都只取运行时文件。
+  - 缺少某个子目录时对应功能不可用，其余功能照常可用。
 
 ## 注释
 
@@ -72,6 +74,10 @@ target\release\photo-viewer.exe              # 打开空窗口
 target\release\photo-viewer.exe <图片路径>    # 直接打开某张图
 ```
 
+release 构建时 `build.rs` 会把 `models/` 里的运行时模型暂存到 `target\release\models\`
+（按模型分子目录，只含运行时文件，优先硬链接），所以 release 产物自带模型；
+debug 与测试仍从仓库根的 `models/` 解析。
+
 ## 打包
 
 ```powershell
@@ -85,7 +91,7 @@ powershell -ExecutionPolicy Bypass -File tools\package.ps1
 photo-viewer.exe
 DirectML.dll          OCR 检测加速用
 msvcp140.dll 等       VC 运行库，目标机无需预装
-models/               OCR 模型
+models/               模型，按模型分子目录：paddleocr/、LFM2.5-VL/、siglip2-large-patch16-384/
 使用说明.md
 ```
 

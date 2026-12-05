@@ -300,9 +300,10 @@ fn ensure_engine<'a>(
 
 /// 计算单张图片的向量与元数据。
 fn embed_one(engine: &mut EmbeddingEngine, path: &Path) -> Result<EmbeddingRecord, String> {
-    let decoded =
-        image::open(path).map_err(|e| format!("解码图片失败（{}）：{e}", path.display()))?;
-    let rgb = decoded.to_rgb8();
+    // 相机 RAW 也要能算向量：统一走 raw 里的解码（RAW 显影，其余交给 image crate）。
+    let rgba = crate::raw::decode_rgba(path)
+        .map_err(|e| format!("解码图片失败（{}）：{e}", path.display()))?;
+    let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
     let (width, height) = (rgb.width(), rgb.height());
     let vector = engine.embed_image(&rgb)?;
     let file_size = std::fs::metadata(path)

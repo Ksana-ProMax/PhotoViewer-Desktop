@@ -28,6 +28,8 @@ mod histogram;
 mod histogram_worker;
 mod icons;
 mod loader;
+mod model_download;
+mod model_layout;
 mod model_paths;
 mod ocr;
 mod ocr_cache;
@@ -40,6 +42,8 @@ mod viewer;
 mod vlm;
 mod vlm_worker;
 
+#[cfg(test)]
+mod model_download_e2e_test;
 #[cfg(test)]
 mod ocr_e2e_test;
 

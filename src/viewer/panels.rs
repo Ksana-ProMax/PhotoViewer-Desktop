@@ -9,9 +9,14 @@ use crate::icons;
 use crate::settings::BoxColor;
 
 impl PhotoViewer {
-    /// 设置面板：通用分页与模型相关分页。
+    /// 设置面板：通用分页与模型相关分页；搜索框非空时改为列出全部命中的项目。
     pub(super) fn settings_window(&mut self, ctx: &egui::Context) -> Option<egui::Rect> {
         if !self.settings_open {
+            // 窗口关着时清空搜索词：无论从哪条路径关闭，下次打开都回到普通展示。
+            if !self.settings_search.is_empty() {
+                eprintln!("[settings] 设置窗口已关闭，清空搜索词");
+                self.settings_search.clear();
+            }
             return None;
         }
         let bg = self.settings.background;
@@ -20,6 +25,8 @@ impl PhotoViewer {
         let mut close_clicked = false;
         let mut clear_cache = false;
         let old = self.settings.clone();
+        // 搜索词先取出来：闭包里既要改搜索框又要改设置本身。
+        let mut search = std::mem::take(&mut self.settings_search);
         let shown = egui::Window::new("设置")
             .open(&mut open)
             .resizable(false)
@@ -33,130 +40,66 @@ impl PhotoViewer {
             )
             .show(ctx, |ui| {
                 close_clicked = compact_title(ui, "设置", None, fg);
-                // 分页：通用放原有设置项，模型相关放各模型文件的路径。
-                ui.horizontal(|ui| {
-                    for tab in SettingsTab::ALL {
-                        if ui
-                            .selectable_label(self.settings_tab == tab, tab.label())
-                            .clicked()
-                        {
-                            self.settings_tab = tab;
-                        }
-                    }
-                });
+                ui.add(
+                    egui::TextEdit::singleline(&mut search)
+                        .hint_text("搜索设置项")
+                        .desired_width(240.0),
+                );
                 ui.separator();
-                match self.settings_tab {
-                    SettingsTab::General => {
-                        egui::Grid::new("settings_grid")
-                            .num_columns(2)
-                            .striped(true)
-                            .show(ui, |ui| {
-                        ui.label("背景色");
-                        egui::ComboBox::from_id_salt("background")
-                            .selected_text(self.settings.background.label())
-                            .show_ui(ui, |ui| {
-                                for option in Background::ALL {
-                                    let selected = option == self.settings.background;
-                                    if ui.selectable_label(selected, option.label()).clicked() {
-                                        self.settings.background = option;
-                                    }
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label("缓存张数");
-                        stepper(ui, &mut self.settings.cache_count, 0..=20, 1.0, "", fg);
-                        ui.end_row();
-
-                        ui.label("隐藏控制栏");
-                        ui.checkbox(&mut self.settings.hide_controls, "鼠标移到底部时显示");
-                        ui.end_row();
-
-                        ui.label("缩放步进");
-                        stepper(ui, &mut self.settings.zoom_step, 1.0..=100.0, 1.0, "%", fg);
-                        ui.end_row();
-
-                        ui.label("图片内边距");
-                        stepper(ui, &mut self.settings.padding, 0..=200, 1.0, "px", fg);
-                        ui.end_row();
-
-                        ui.label("OCR 框颜色");
-                        egui::ComboBox::from_id_salt("ocr_box_color")
-                            .selected_text(self.settings.ocr_box_color.label())
-                            .show_ui(ui, |ui| {
-                                for option in BoxColor::ALL {
-                                    let selected = option == self.settings.ocr_box_color;
-                                    if ui.selectable_label(selected, option.label()).clicked() {
-                                        self.settings.ocr_box_color = option;
-                                    }
-                                }
-                            });
-                        ui.end_row();
-
-                        ui.label("OCR 缓存张数");
-                        stepper(ui, &mut self.settings.ocr_cache_cap, 1..=500, 1.0, "", fg);
-                        ui.end_row();
-
-                        ui.label("自动保存编辑");
-                        ui.checkbox(&mut self.settings.auto_save_edit, "切换图片时保存未保存的编辑");
-                        ui.end_row();
-
-                        ui.label("向量库容量");
-                        stepper(
-                            ui,
-                            &mut self.settings.embed_db_cap,
-                            crate::settings::EMBED_CAP_MIN..=crate::settings::EMBED_CAP_MAX,
-                            100.0,
-                            "",
-                            fg,
-                        );
-                        ui.end_row();
-
-                        ui.label("自动计算向量");
-                        // 没有 GPU 时自动计算不可用：探测结果出来前也先锁着。
-                        let gpu_ready = self.embed_gpu == Some(true);
-                        let mut auto_embed = self.settings.auto_embed;
-                        let mut response = ui.add_enabled(
-                            gpu_ready,
-                            egui::Checkbox::new(&mut auto_embed, "打开图片时自动计算"),
-                        );
-                        if self.embed_gpu.is_none() {
-                            response = response.on_hover_text("正在检测 GPU 支持…");
-                        } else if !gpu_ready {
-                            response = response.on_hover_text("未检测到 GPU，无法自动计算向量");
+                let query = search.to_lowercase();
+                if query.is_empty() {
+                    // 分页：通用放原有设置项，模型相关放各模型文件的路径。
+                    ui.horizontal(|ui| {
+                        for tab in SettingsTab::ALL {
+                            if ui
+                                .selectable_label(self.settings_tab == tab, tab.label())
+                                .clicked()
+                            {
+                                self.settings_tab = tab;
+                            }
                         }
-                        if response.changed() {
-                            self.settings.auto_embed = auto_embed;
+                    });
+                    ui.separator();
+                    match self.settings_tab {
+                        SettingsTab::General => {
+                            self.general_settings_grid(ui, "");
+                            ui.separator();
+                            if ui
+                                .button("清除所有缓存")
+                                .on_hover_text("清除全部图片的向量缓存文件")
+                                .clicked()
+                            {
+                                clear_cache = true;
+                            }
                         }
-                        ui.end_row();
-
-                        ui.label("图片查询结果数量");
-                        stepper(
-                            ui,
-                            &mut self.settings.embed_top_k,
-                            crate::settings::EMBED_TOP_K_MIN..=crate::settings::EMBED_TOP_K_MAX,
-                            1.0,
-                            " 条",
-                            fg,
-                        );
-                        ui.end_row();
-                            });
-                        ui.separator();
-                        if ui
-                            .button("清除所有缓存")
-                            .on_hover_text("清除全部图片的向量缓存文件")
-                            .clicked()
-                        {
-                            clear_cache = true;
+                        SettingsTab::Models => {
+                            self.model_settings_tab(ui, "");
                         }
                     }
-                    SettingsTab::Models => self.model_settings_tab(ui),
+                } else {
+                    // 搜索模式：不画分页按钮，直接列出两个分页里所有命中的项目。
+                    let mut hit = false;
+                    egui::ScrollArea::vertical()
+                        .max_height(SETTINGS_SEARCH_MAX_HEIGHT)
+                        .show(ui, |ui| {
+                            hit |= self.general_settings_grid(ui, &query);
+                            hit |= self.model_settings_tab(ui, &query);
+                            if !hit {
+                                ui.label("没有匹配的设置项");
+                            }
+                        });
                 }
             });
         if close_clicked {
             open = false;
         }
         self.settings_open = open;
+        // 关闭窗口时清空搜索词：留到下一帧由上面的早退分支处理也行，这里立刻清掉更干脆。
+        if !open && !search.is_empty() {
+            eprintln!("[settings] 关闭设置窗口，清空搜索词：{search}");
+            search.clear();
+        }
+        self.settings_search = search;
         if clear_cache {
             self.request_clear_cache();
         }
@@ -189,6 +132,151 @@ impl PhotoViewer {
             }
         }
         shown.map(|inner| inner.response.rect)
+    }
+
+    /// 通用设置项网格；query 非空时只画命中的项目，返回是否画了任何一行。
+    fn general_settings_grid(&mut self, ui: &mut egui::Ui, query: &str) -> bool {
+        let fg = self.settings.background.foreground();
+        let mut shown = false;
+        egui::Grid::new("settings_grid")
+            .num_columns(2)
+            .striped(true)
+            .show(ui, |ui| {
+                let label = "背景色";
+                if label_hit(label, query) {
+                    shown = true;
+                    ui.label(label);
+                    egui::ComboBox::from_id_salt("background")
+                        .selected_text(self.settings.background.label())
+                        .show_ui(ui, |ui| {
+                            for option in Background::ALL {
+                                let selected = option == self.settings.background;
+                                if ui.selectable_label(selected, option.label()).clicked() {
+                                    self.settings.background = option;
+                                }
+                            }
+                        });
+                    ui.end_row();
+                }
+
+                let label = "缓存张数";
+                if label_hit(label, query) {
+                    shown = true;
+                    ui.label(label);
+                    stepper(ui, &mut self.settings.cache_count, 0..=20, 1.0, "", fg);
+                    ui.end_row();
+                }
+
+                let label = "隐藏控制栏";
+                if label_hit(label, query) {
+                    shown = true;
+                    ui.label(label);
+                    ui.checkbox(&mut self.settings.hide_controls, "鼠标移到底部时显示");
+                    ui.end_row();
+                }
+
+                let label = "缩放步进";
+                if label_hit(label, query) {
+                    shown = true;
+                    ui.label(label);
+                    stepper(ui, &mut self.settings.zoom_step, 1.0..=100.0, 1.0, "%", fg);
+                    ui.end_row();
+                }
+
+                let label = "图片内边距";
+                if label_hit(label, query) {
+                    shown = true;
+                    ui.label(label);
+                    stepper(ui, &mut self.settings.padding, 0..=200, 1.0, "px", fg);
+                    ui.end_row();
+                }
+
+                let label = "OCR 框颜色";
+                if label_hit(label, query) {
+                    shown = true;
+                    ui.label(label);
+                    egui::ComboBox::from_id_salt("ocr_box_color")
+                        .selected_text(self.settings.ocr_box_color.label())
+                        .show_ui(ui, |ui| {
+                            for option in BoxColor::ALL {
+                                let selected = option == self.settings.ocr_box_color;
+                                if ui.selectable_label(selected, option.label()).clicked() {
+                                    self.settings.ocr_box_color = option;
+                                }
+                            }
+                        });
+                    ui.end_row();
+                }
+
+                let label = "OCR 缓存张数";
+                if label_hit(label, query) {
+                    shown = true;
+                    ui.label(label);
+                    stepper(ui, &mut self.settings.ocr_cache_cap, 1..=500, 1.0, "", fg);
+                    ui.end_row();
+                }
+
+                let label = "自动保存编辑";
+                if label_hit(label, query) {
+                    shown = true;
+                    ui.label(label);
+                    ui.checkbox(&mut self.settings.auto_save_edit, "切换图片时保存未保存的编辑");
+                    ui.end_row();
+                }
+
+                let label = "向量库容量";
+                if label_hit(label, query) {
+                    shown = true;
+                    ui.label(label);
+                    stepper(
+                        ui,
+                        &mut self.settings.embed_db_cap,
+                        crate::settings::EMBED_CAP_MIN..=crate::settings::EMBED_CAP_MAX,
+                        100.0,
+                        "",
+                        fg,
+                    );
+                    ui.end_row();
+                }
+
+                let label = "自动计算向量";
+                if label_hit(label, query) {
+                    shown = true;
+                    ui.label(label);
+                    // 没有 GPU 时自动计算不可用：探测结果出来前也先锁着。
+                    let gpu_ready = self.embed_gpu == Some(true);
+                    let mut auto_embed = self.settings.auto_embed;
+                    let mut response = ui.add_enabled(
+                        gpu_ready,
+                        egui::Checkbox::new(&mut auto_embed, "打开图片时自动计算"),
+                    );
+                    if self.embed_gpu.is_none() {
+                        response = response.on_hover_text("正在检测 GPU 支持…");
+                    } else if !gpu_ready {
+                        response = response.on_hover_text("未检测到 GPU，无法自动计算向量");
+                    }
+                    if response.changed() {
+                        self.settings.auto_embed = auto_embed;
+                    }
+                    ui.end_row();
+                }
+
+                let label = "图片查询结果数量";
+                if label_hit(label, query) {
+                    shown = true;
+                    ui.label(label);
+                    stepper(
+                        ui,
+                        &mut self.settings.embed_top_k,
+                        crate::settings::EMBED_TOP_K_MIN..=crate::settings::EMBED_TOP_K_MAX,
+                        1.0,
+                        " 条",
+                        fg,
+                    );
+                    ui.end_row();
+                }
+            });
+        shown
     }
 
     /// 编辑面板：缩放、翻转、旋转与色调调整，底部为保存按钮。

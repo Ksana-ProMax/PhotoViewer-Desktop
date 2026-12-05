@@ -5,6 +5,7 @@ use std::sync::mpsc::channel;
 
 use crate::gallery;
 use crate::loader;
+use crate::model_paths::ModelGroup;
 
 impl PhotoViewer {
     /// 打开指定图片，并把同目录图片作为前后切换的范围。
@@ -995,6 +996,10 @@ impl PhotoViewer {
             self.refuse_cpu_inference("OCR 识别");
             return;
         };
+        // 模型文件缺失时先确认下载：不让后台线程去报「模型无法使用」。
+        if !self.ensure_models(ModelGroup::Ocr, "OCR 识别") {
+            return;
+        }
 
         self.ocr_token += 1;
         self.ocr_running = true;
@@ -1033,6 +1038,10 @@ impl PhotoViewer {
         // 禁用 CPU 推理时，没有 DirectML 就直接拒绝并弹窗。
         if !self.allow_cpu() && !crate::ort_env::directml_available() {
             self.refuse_cpu_inference("OCR 识别");
+            return;
+        }
+        // 模型文件缺失时先确认下载：不让后台线程去报「模型无法使用」。
+        if !self.ensure_models(ModelGroup::Ocr, "OCR 识别") {
             return;
         }
         self.ocr_token += 1;

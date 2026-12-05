@@ -1,7 +1,7 @@
 //! 模型相关设置：模型文件路径、禁用 CPU 推理、清除缓存，以及推理被拒与模型报错的弹窗。
 
 use super::*;
-use super::widgets::window_frame;
+use super::widgets::{label_hit, window_frame};
 
 use crate::model_paths::{ModelFile, ModelGroup, ModelPaths};
 
@@ -52,25 +52,51 @@ impl PhotoViewer {
         self.model_error = Some(error);
     }
 
-    /// 模型分页：禁用 CPU 推理开关与各模型文件的路径。
-    pub(super) fn model_settings_tab(&mut self, ui: &mut egui::Ui) {
-        ui.checkbox(&mut self.settings.no_cpu_inference, "不使用 CPU 推理");
-        ui.label(
-            egui::RichText::new("勾选后，模型只能用 CPU 推理时程序会直接拒绝并弹窗告知。")
-                .small(),
-        );
-        ui.separator();
-        egui::ScrollArea::vertical()
-            .max_height(300.0)
-            .show(ui, |ui| {
-                for group in ModelGroup::ALL {
-                    ui.label(egui::RichText::new(group.label()).strong());
-                    for file in ModelFile::ALL.into_iter().filter(|file| file.group() == group) {
-                        self.model_path_row(ui, file);
-                    }
-                    ui.add_space(4.0);
-                }
-            });
+    /// 模型分页：禁用 CPU 推理开关与各模型文件的路径；query 非空时只画命中的项目。
+    pub(super) fn model_settings_tab(&mut self, ui: &mut egui::Ui, query: &str) -> bool {
+        let mut shown = false;
+        let label = "不使用 CPU 推理";
+        if label_hit(label, query) {
+            shown = true;
+            ui.checkbox(&mut self.settings.no_cpu_inference, label);
+            ui.label(
+                egui::RichText::new("勾选后，模型只能用 CPU 推理时程序会直接拒绝并弹窗告知。")
+                    .small(),
+            );
+        }
+        if query.is_empty() {
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .max_height(300.0)
+                .show(ui, |ui| shown |= self.model_path_rows(ui, query));
+        } else {
+            // 搜索模式下由外层滚动区接管，不再套一层滚动。
+            shown |= self.model_path_rows(ui, query);
+        }
+        shown
+    }
+
+    /// 各分组的模型文件路径行；query 非空时只画命中的文件，且不画分组抬头。
+    fn model_path_rows(&mut self, ui: &mut egui::Ui, query: &str) -> bool {
+        let mut shown = false;
+        for group in ModelGroup::ALL {
+            let files: Vec<ModelFile> = ModelFile::ALL
+                .into_iter()
+                .filter(|file| file.group() == group && label_hit(file.label(), query))
+                .collect();
+            if files.is_empty() {
+                continue;
+            }
+            if query.is_empty() {
+                ui.label(egui::RichText::new(group.label()).strong());
+            }
+            for file in files {
+                self.model_path_row(ui, file);
+                shown = true;
+            }
+            ui.add_space(4.0);
+        }
+        shown
     }
 
     /// 一个模型文件路径：可改的文本框、「浏览…」与恢复默认。

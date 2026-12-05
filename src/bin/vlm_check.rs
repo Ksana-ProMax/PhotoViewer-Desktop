@@ -6,6 +6,8 @@
 // 校验工具只用到引擎的一部分接口。
 #![allow(dead_code)]
 
+#[path = "../model_layout.rs"]
+mod model_layout;
 #[path = "../model_paths.rs"]
 mod model_paths;
 #[path = "../vlm.rs"]

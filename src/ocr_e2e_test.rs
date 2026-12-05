@@ -1,6 +1,6 @@
 //! 集成测试：用项目内的真实 ONNX 模型跑通检测→识别全流程。
 //!
-//! 需要 `models/` 目录下存在 det.onnx、rec.onnx、dict.txt。
+//! 需要 `models/paddleocr/` 目录下存在 det.onnx、rec.onnx、dict.txt。
 //! 模型缺失时该测试自动跳过，避免在没有模型的机器上失败。
 //!
 //! 设置环境变量可验证识别准确率：
@@ -12,31 +12,6 @@ use image::RgbaImage;
 use crate::model_paths::ModelPaths;
 use crate::ocr::OcrEngine;
 use crate::ocr_worker::{self, Msg};
-
-/// 模型目录：优先取可执行文件旁的 models/，否则取当前目录下的 models/。
-fn model_dir() -> std::path::PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let candidate = dir.join("models");
-        if candidate.is_dir() {
-            return candidate;
-        }
-    }
-    // 测试二进制位于 target/debug 下，向上两级是项目根目录。
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(root) = exe
-            .parent()
-            .and_then(|p| p.parent())
-            .and_then(|p| p.parent())
-    {
-        let candidate = root.join("models");
-        if candidate.is_dir() {
-            return candidate;
-        }
-    }
-    std::path::PathBuf::from("models")
-}
 
 /// 造一张含文字笔画的测试图（无字体依赖）。
 fn sample_image() -> RgbaImage {
@@ -52,12 +27,11 @@ fn sample_image() -> RgbaImage {
 
 #[test]
 fn recognize_runs_end_to_end_with_real_models() {
-    let dir = model_dir();
-    if !dir.join("det.onnx").exists() {
-        eprintln!("跳过：未找到模型目录 {}", dir.display());
+    let files = ModelPaths::defaults().ocr();
+    if !files.det.exists() {
+        eprintln!("跳过：未找到检测模型 {}", files.det.display());
         return;
     }
-    let files = ModelPaths::defaults().ocr();
     let mut engine = OcrEngine::load(&files, true).expect("加载模型失败");
 
     // 指定了真实图片时验证识别准确率，否则用合成图验证链路。
@@ -121,9 +95,9 @@ fn recognize_runs_end_to_end_with_real_models() {
 /// 覆盖后台工作线程的完整链路：提交任务 → 收到进度 → 收到结果。
 #[test]
 fn worker_thread_completes_recognition_task() {
-    let dir = model_dir();
-    if !dir.join("det.onnx").exists() {
-        eprintln!("跳过：未找到模型目录 {}", dir.display());
+    let files = ModelPaths::defaults().ocr();
+    if !files.det.exists() {
+        eprintln!("跳过：未找到检测模型 {}", files.det.display());
         return;
     }
     let Ok(image_path) = std::env::var("PV_OCR_TEST_IMAGE") else {
@@ -135,13 +109,7 @@ fn worker_thread_completes_recognition_task() {
         .to_rgba8();
 
     let worker = ocr_worker::OcrWorker::spawn();
-    worker.recognize(
-        1,
-        std::path::PathBuf::from(&image_path),
-        image,
-        ModelPaths::defaults().ocr(),
-        true,
-    );
+    worker.recognize(1, std::path::PathBuf::from(&image_path), image, files, true);
 
     // 应陆续收到进度消息，最后是完成消息。
     let mut progress_count = 0usize;

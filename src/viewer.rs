@@ -19,6 +19,7 @@ use crate::histogram::Histogram;
 use crate::histogram_worker::HistogramWorker;
 use crate::icons;
 use crate::loader::Loader;
+use crate::model_download::{ModelDownloadWorker, RepoFile};
 use crate::model_paths::ModelPaths;
 use crate::ocr::TextBox;
 use crate::ocr_cache::OcrCache;
@@ -33,6 +34,7 @@ mod controls;
 mod core;
 mod embedding_panel;
 mod info;
+mod model_download_panel;
 mod model_panel;
 mod panels;
 mod similar_panel;
@@ -43,6 +45,8 @@ use widgets::apply_background_style;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod model_download_flow_test;
 #[cfg(test)]
 mod embedding_e2e_test;
 #[cfg(test)]
@@ -70,6 +74,8 @@ const CLOSE_ICON_SIZE: f32 = 11.0;
 const STEP_ICON_SIZE: f32 = 12.0;
 /// 控制栏第二排的预留高度（点），与图标按钮同高。
 const SECOND_ROW_HEIGHT: f32 = icons::ICON_SIZE + 6.0;
+/// 设置搜索结果区的最大高度（点），命中项太多时在窗口内滚动。
+const SETTINGS_SEARCH_MAX_HEIGHT: f32 = 420.0;
 /// 图片比视口大出多少比例后，缩放才完全跟随光标；中间为居中到光标的平滑过渡。
 const BLEND_RATIO: f32 = 0.15;
 /// 视频播放条高度（点）。
@@ -120,6 +126,8 @@ pub struct PhotoViewer {
     settings_open: bool,
     /// 设置窗口当前分页。
     settings_tab: model_panel::SettingsTab,
+    /// 设置窗口的搜索词：非空即搜索模式，关闭窗口时清空。
+    settings_search: String,
     /// 默认位置解析出的模型文件路径：启动时算一次。
     model_defaults: ModelPaths,
     /// 待确认的清除缓存请求：值是将被清除的图片张数。
@@ -128,6 +136,20 @@ pub struct PhotoViewer {
     cpu_refuse: Option<String>,
     /// 模型无法使用时给用户看的错误。
     model_error: Option<String>,
+    /// 待确认的缺失模型下载：记下缺失文件与下载批次。
+    model_dl_confirm: Option<model_download_panel::ModelDlConfirm>,
+    /// 下载模型文件的后台线程。
+    model_dl_worker: Option<ModelDownloadWorker>,
+    /// 当前下载批次的文件列表。
+    model_dl_job: Vec<&'static RepoFile>,
+    /// 已下载完成的文件：收尾时关联进配置。
+    model_dl_done: Vec<&'static RepoFile>,
+    /// 当前下载的进度。
+    model_dl_progress: model_download_panel::ModelDlProgress,
+    /// 下载失败原因：非空时进度弹窗改成失败提示。
+    model_dl_failed: Option<String>,
+    /// 用户是否主动取消了下载。
+    model_dl_canceled: bool,
     /// 设置自上次落盘后是否被改动。
     settings_dirty: bool,
     /// 当前显示比例（动画值，100 表示原始像素 1:1）。
@@ -312,8 +334,14 @@ pub struct PhotoViewer {
     embed_stage: String,
     /// 待处理的计算请求。
     embed_pending: Option<EmbedRequest>,
-    /// 批量任务待确认的图片列表。
-    embed_batch_confirm: Option<Vec<PathBuf>>,
+    /// 批量确认框对应的目录：Some 表示确认框开着。
+    embed_batch_dir: Option<PathBuf>,
+    /// 批量确认框的「包含子文件夹」勾选状态：每次打开都从关开始。
+    embed_batch_recursive: bool,
+    /// 批量确认框的「包含 RAW 文件」勾选状态：每次打开都从关开始。
+    embed_batch_raw: bool,
+    /// 当前勾选组合下枚举出的图片列表：确认期间只算一次，勾选变化后重算。
+    embed_batch_list: Option<Vec<PathBuf>>,
     /// 自动计算的待办路径：等 OCR/VLM 结束后再算。
     embed_auto_pending: Option<PathBuf>,
     /// 文本向量计算的令牌：与图片计算分开，互不影响。
@@ -420,10 +448,18 @@ impl PhotoViewer {
             settings: Settings::default(),
             settings_open: false,
             settings_tab: model_panel::SettingsTab::General,
+            settings_search: String::new(),
             model_defaults: ModelPaths::defaults(),
             cache_clear_confirm: None,
             cpu_refuse: None,
             model_error: None,
+            model_dl_confirm: None,
+            model_dl_worker: None,
+            model_dl_job: Vec::new(),
+            model_dl_done: Vec::new(),
+            model_dl_progress: model_download_panel::ModelDlProgress::default(),
+            model_dl_failed: None,
+            model_dl_canceled: false,
             settings_dirty: false,
             zoom: 100.0,
             zoom_target: 100.0,
@@ -516,7 +552,10 @@ impl PhotoViewer {
             embed_progress: 0.0,
             embed_stage: String::new(),
             embed_pending: None,
-            embed_batch_confirm: None,
+            embed_batch_dir: None,
+            embed_batch_recursive: false,
+            embed_batch_raw: false,
+            embed_batch_list: None,
             embed_auto_pending: None,
             embed_text_token: 0,
             embed_text_vector: None,
@@ -656,6 +695,7 @@ impl eframe::App for PhotoViewer {
         self.poll_vlm(&ctx);
         self.poll_embed(&ctx);
         self.poll_similar(&ctx);
+        self.model_dl_poll(&ctx);
         self.poll_editor();
         self.poll_histogram();
         self.handle_shortcuts(&ctx);
@@ -691,6 +731,8 @@ impl eframe::App for PhotoViewer {
         self.cache_clear_confirm_modal(&ctx);
         self.cpu_refuse_modal(&ctx);
         self.model_error_modal(&ctx);
+        self.model_dl_confirm_modal(&ctx);
+        self.model_dl_progress_modal(&ctx);
         // 换图确认框最后画，保证盖在其它浮动窗口之上。
         self.switch_confirm(&ctx);
 

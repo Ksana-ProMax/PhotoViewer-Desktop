@@ -9,6 +9,7 @@ use super::widgets::window_frame;
 use crate::embedding::EMBED_DIM;
 use crate::embedding_store::{self, EmbeddingRecord};
 use crate::icons::{self, Icon};
+use crate::model_paths::ModelGroup;
 use crate::settings::{EMBED_TOP_K_MAX, EMBED_TOP_K_MIN};
 
 use half::f16;
@@ -25,7 +26,7 @@ pub(super) const NO_DATA_HINT: &str = "记录库里还没有图片数据，请�
 /// 临时向量请求的令牌基数：与向量计算、文本计算的令牌空间分开。
 pub(super) const VECTOR_TOKEN_BASE: u64 = 1 << 40;
 /// 缩略图的最大边长（像素）。
-const THUMB_SIZE: u32 = 64;
+pub(super) const THUMB_SIZE: u32 = 64;
 /// 结果行里缩略图的显示边长（点）。
 const THUMB_BOX: f32 = 48.0;
 
@@ -384,8 +385,9 @@ pub(super) fn run_search(job: SearchJob) -> SearchOutcome {
 }
 
 /// 后台解码缩略图：先缩到小图，纹理留给界面线程建。
-fn load_thumb(path: &Path) -> Option<Thumb> {
-    let decoded = image::open(path).ok()?;
+pub(super) fn load_thumb(path: &Path) -> Option<Thumb> {
+    // 相机 RAW 走专用显影：库里若有 RAW 记录也要能画出缩略图。
+    let decoded = crate::raw::decode_rgba(path).ok()?;
     // thumbnail 直接返回 RGBA8 的小图。
     let small = image::imageops::thumbnail(&decoded, THUMB_SIZE, THUMB_SIZE);
     Some(Thumb {
@@ -462,6 +464,10 @@ impl PhotoViewer {
             self.similar_status = Some("其它模型正在运行，暂不能搜索".to_string());
             return;
         }
+        // 模型文件缺失时先确认下载：不让后台线程去报「模型无法使用」。
+        if !self.ensure_models(ModelGroup::Embed, "相似度查找") {
+            return;
+        }
         self.similar_pending = Some(SimilarRequest::Text(text));
         self.dispatch_similar_pending(None);
     }
@@ -487,6 +493,10 @@ impl PhotoViewer {
         };
         if !self.similar_available() {
             self.similar_status = Some("其它模型正在运行，暂不能搜索".to_string());
+            return;
+        }
+        // 模型文件缺失时先确认下载：不让后台线程去报「模型无法使用」。
+        if !self.ensure_models(ModelGroup::Embed, "相似度查找") {
             return;
         }
         // 库里已有记录：直接用它的向量。

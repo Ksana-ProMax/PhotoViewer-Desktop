@@ -8,6 +8,8 @@
 
 #[path = "../ort_env.rs"]
 mod ort_env;
+#[path = "../model_layout.rs"]
+mod model_layout;
 #[path = "../model_paths.rs"]
 mod model_paths;
 #[path = "../embedding.rs"]

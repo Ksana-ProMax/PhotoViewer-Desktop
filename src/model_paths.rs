@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-/// 向量模型子目录名（相对 models/）。
-const EMBED_SUBDIR: &str = "siglip2-onnx";
+use crate::model_layout::{EMBED_SUBDIR, OCR_SUBDIR, VLM_SUBDIR};
+
 /// 向量模型清单文件名。
 const EMBED_MANIFEST: &str = "manifest.json";
 /// AI 对话模型清单文件名。
@@ -267,28 +267,27 @@ fn candidate_dirs() -> Vec<PathBuf> {
     candidates
 }
 
-/// OCR 模型目录：首个含 det.onnx 的候选目录。
+/// OCR 模型目录：首个含 paddleocr/det.onnx 的候选目录下的子目录。
 pub fn default_ocr_dir() -> PathBuf {
-    candidate_dirs()
-        .into_iter()
-        .find(|dir| dir.join("det.onnx").exists())
-        .unwrap_or_else(|| PathBuf::from("models"))
+    models_root(&[OCR_SUBDIR, "det.onnx"]).join(OCR_SUBDIR)
 }
 
-/// 向量模型目录：首个含 siglip2-onnx/vision_fp16.onnx 的候选目录下的子目录。
+/// 向量模型目录：首个含 siglip2-large-patch16-384/vision_fp16.onnx 的候选目录下的子目录。
 pub fn default_embed_dir() -> PathBuf {
-    candidate_dirs()
-        .into_iter()
-        .find(|dir| dir.join(EMBED_SUBDIR).join("vision_fp16.onnx").exists())
-        .unwrap_or_else(|| PathBuf::from("models"))
-        .join(EMBED_SUBDIR)
+    models_root(&[EMBED_SUBDIR, EMBED_FALLBACK[0]]).join(EMBED_SUBDIR)
 }
 
-/// AI 对话模型目录：首个含默认 gguf 的候选目录。
+/// AI 对话模型目录：首个含 LFM2.5-VL/默认 gguf 的候选目录下的子目录。
 pub fn default_vlm_dir() -> PathBuf {
+    models_root(&[VLM_SUBDIR, VLM_FALLBACK[0]]).join(VLM_SUBDIR)
+}
+
+/// 首个含指定相对路径的候选 models 目录，全都没有时回退到当前目录下的 models。
+fn models_root(probe: &[&str]) -> PathBuf {
+    let probe: PathBuf = probe.iter().collect();
     candidate_dirs()
         .into_iter()
-        .find(|dir| dir.join(VLM_FALLBACK[0]).exists())
+        .find(|dir| dir.join(&probe).exists())
         .unwrap_or_else(|| PathBuf::from("models"))
 }
 

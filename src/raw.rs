@@ -58,6 +58,23 @@ pub fn decode(path: &Path) -> Result<RgbaImage, String> {
     }
 }
 
+/// 解码图片为 RGBA：相机 RAW 走专用显影，其余交给 image crate。
+///
+/// 打开图片、算向量与搜索缩略图都走这里，三处对 RAW 的处理保持一致。
+pub fn decode_rgba(path: &Path) -> Result<RgbaImage, String> {
+    if is_raw_path(path) {
+        return decode(path);
+    }
+    let reader = image::ImageReader::open(path)
+        .map_err(|err| format!("无法打开文件: {err}"))?
+        .with_guessed_format()
+        .map_err(|err| format!("无法识别图片格式: {err}"))?;
+    reader
+        .decode()
+        .map(|img| img.to_rgba8())
+        .map_err(|err| format!("解码失败: {err}"))
+}
+
 /// 内嵌预览图：相机自己渲染的那张 JPEG，显影不可用时的兜底。
 fn decode_preview(raw: &FlashRaw<'_>) -> Result<RgbaImage, String> {
     let Some(preview) = raw.preview() else {
@@ -100,5 +117,26 @@ mod tests {
             image.width(),
             image.height()
         );
+    }
+
+    /// 统一解码：普通图片交给 image crate，RAW 走显影分支。
+    #[test]
+    fn decode_rgba_routes_raw_and_normal_images() {
+        let dir = std::env::temp_dir().join("photo-viewer-raw-decode-rgba");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // 普通 PNG：正常解码。
+        let png = dir.join("a.png");
+        image::RgbaImage::new(8, 6).save(&png).unwrap();
+        let decoded = decode_rgba(&png).expect("PNG 应能解码");
+        assert_eq!((decoded.width(), decoded.height()), (8, 6));
+
+        // 假的 RAW：应落到 RAW 分支并报 RAW 错误，而不是 image crate 的格式错误。
+        let fake = dir.join("fake.ARW");
+        std::fs::write(&fake, b"not-a-raw").unwrap();
+        let err = decode_rgba(&fake).unwrap_err();
+        assert!(err.contains("RAW"), "RAW 文件应走 RAW 分支：{err}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

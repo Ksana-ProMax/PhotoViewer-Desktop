@@ -2,8 +2,8 @@
 //!
 //! llama.cpp 以官方预编译动态库（release b12977 == tag v1.1.1）随 exe 分发，
 //! 运行时用 LoadLibrary + GetProcAddress 取符号，因此 cargo build 不依赖 C++ 工具链。
-//! 模型与视觉投影（mmproj）都放在 models/ 目录；解码参数与 Python 基准
-//! （tools/vlm_python/run_vlm.py）严格对齐，参数来源见 models/vlm_manifest.json。
+//! 模型与视觉投影（mmproj）都放在 models/LFM2.5-VL/ 目录；解码参数与 Python 基准
+//! （tools/vlm_python/run_vlm.py）严格对齐，参数来源见 models/LFM2.5-VL/vlm_manifest.json。
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;

@@ -1061,6 +1061,102 @@ fn floating_window_avoids_control_bar() {
     );
 }
 
+/// 跑几帧设置窗口，返回窗口里画出的全部文字。
+fn settings_texts(app: &mut PhotoViewer, ctx: &egui::Context) -> Vec<String> {
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        let output = ctx.run_pass(input, |ctx| {
+            app.settings_window(ctx);
+        });
+        texts.clear();
+        for clipped in &output.shapes {
+            if let egui::Shape::Text(text) = &clipped.shape {
+                texts.push(text.galley.job.text.clone());
+            }
+        }
+        output.drop_without_applying_deltas();
+    }
+    texts
+}
+
+/// 搜索框为空时照常分页展示；非空时隐藏分页按钮，只列出标签命中的项目。
+#[test]
+fn settings_search_lists_only_matching_items() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(egui::FontDefinitions::empty());
+    let mut app = PhotoViewer::new();
+    app.settings_open = true;
+
+    let all = settings_texts(&mut app, &ctx);
+    assert!(all.iter().any(|t| t == "通用"), "空搜索词应显示分页按钮");
+    assert!(all.iter().any(|t| t == "背景色"), "空搜索词应展示全部项目");
+
+    app.settings_search = "缓存".to_string();
+    let hits = settings_texts(&mut app, &ctx);
+    assert!(
+        !hits.iter().any(|t| t == "通用" || t == "模型相关"),
+        "搜索模式应隐藏分页按钮，实际 {hits:?}"
+    );
+    assert!(hits.iter().any(|t| t == "缓存张数"), "命中项应显示");
+    assert!(hits.iter().any(|t| t == "OCR 缓存张数"), "命中项应显示");
+    assert!(!hits.iter().any(|t| t == "背景色"), "未命中项不应显示");
+
+    // 命中不看大小写：另一个分页的模型路径也能被搜到。
+    app.settings_search = "ocr".to_string();
+    let hits = settings_texts(&mut app, &ctx);
+    assert!(hits.iter().any(|t| t == "OCR 框颜色"), "忽略大小写命中");
+
+    app.settings_search = "模型".to_string();
+    let hits = settings_texts(&mut app, &ctx);
+    assert!(
+        hits.iter().any(|t| t == "检测模型 det.onnx"),
+        "模型分页的命中项也应列出，实际 {hits:?}"
+    );
+    assert!(
+        !hits.iter().any(|t| t == "不使用 CPU 推理"),
+        "模型分页里未命中的项目不应显示"
+    );
+
+    app.settings_search = "不存在的设置项".to_string();
+    let hits = settings_texts(&mut app, &ctx);
+    assert!(hits.iter().any(|t| t == "没有匹配的设置项"), "无命中时给出提示");
+}
+
+/// 关闭设置窗口时清空搜索词，下次打开回到普通展示。
+#[test]
+fn settings_search_is_cleared_when_window_closes() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(egui::FontDefinitions::empty());
+    let mut app = PhotoViewer::new();
+    app.settings_search = "缓存".to_string();
+    app.settings_open = false;
+
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1000.0, 800.0),
+        )),
+        ..Default::default()
+    };
+    let output = ctx.run_pass(input, |ctx| {
+        app.settings_window(ctx);
+    });
+    output.drop_without_applying_deltas();
+
+    assert!(
+        app.settings_search.is_empty(),
+        "关闭设置窗口后应清空搜索词，实际 {:?}",
+        app.settings_search
+    );
+}
+
 /// 编辑窗口：抬头与选项排在同一行，各组抬头互相对齐。
 #[test]
 fn edit_window_puts_label_and_options_on_one_row() {
@@ -3139,4 +3235,183 @@ fn cpu_confirm_cancel_drops_the_request() {
 
     assert!(app.embed_pending.is_none(), "取消后不应留下待处理的请求");
     assert!(!app.embed_running, "取消后不应开始计算");
+}
+
+/// 跑一帧批量确认框，返回这一帧里各文字的位置。
+fn batch_confirm_frame(
+    ctx: &egui::Context,
+    input: &egui::RawInput,
+    app: &mut PhotoViewer,
+) -> Vec<(String, egui::Pos2)> {
+    let output = ctx.run_pass(input.clone(), |ctx| app.embed_batch_confirm(ctx));
+    let texts = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) => Some((text.galley.job.text.clone(), text.pos)),
+            _ => None,
+        })
+        .collect();
+    output.drop_without_applying_deltas();
+    texts
+}
+
+/// 批量确认框：默认不勾选子文件夹；勾选后递归枚举并带上子目录图片；取消后复位。
+#[test]
+fn batch_confirm_checkbox_includes_subfolders() {
+    let dir = std::env::temp_dir().join("photo-viewer-batch-recursive");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("root.png"), b"x").unwrap();
+    std::fs::write(dir.join("sub").join("child.png"), b"x").unwrap();
+
+    let mut app = PhotoViewer::new();
+    app.embed_store_dir = dir.join("store");
+    // 直接摆出确认框状态：request_embed_batch 还要检查模型文件。
+    app.embed_batch_dir = Some(dir.clone());
+    app.embed_batch_recursive = false;
+    app.embed_batch_raw = false;
+    app.embed_batch_list = None;
+
+    let ctx = egui::Context::default();
+    ctx.set_fonts(egui::FontDefinitions::empty());
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1100.0, 760.0),
+        )),
+        ..Default::default()
+    };
+
+    // 默认不勾选：只算本层。
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        texts = batch_confirm_frame(&ctx, &input, &mut app);
+    }
+    assert!(
+        texts
+            .iter()
+            .any(|(text, _)| text.contains("当前文件夹里的 1 张")),
+        "未勾选时应只算本层：{texts:?}"
+    );
+    assert!(!app.embed_batch_recursive, "默认不应勾选");
+    assert_eq!(
+        app.embed_batch_list.as_ref().map(|list| list.len()),
+        Some(1),
+        "未勾选时列表只含本层图片"
+    );
+
+    // 点 checkbox：勾选后带上子文件夹。
+    let pos = texts
+        .iter()
+        .find(|(text, _)| text.contains("包含子文件夹的图片"))
+        .map(|(_, pos)| *pos)
+        .expect("确认框应有包含子文件夹的勾选框");
+    let mut clicked = input.clone();
+    clicked.events.push(pointer_button(pos, true));
+    clicked.events.push(pointer_button(pos, false));
+    batch_confirm_frame(&ctx, &clicked, &mut app);
+    assert!(app.embed_batch_recursive, "点过勾选框应变为勾选");
+    assert!(app.embed_batch_list.is_none(), "勾选变化后应作废缓存");
+    let texts = batch_confirm_frame(&ctx, &input, &mut app);
+    assert!(
+        texts
+            .iter()
+            .any(|(text, _)| text.contains("当前文件夹及其子文件夹里的 2 张")),
+        "勾选后应把子文件夹的图片算进来：{texts:?}"
+    );
+    assert_eq!(
+        app.embed_batch_list.as_ref().map(|list| list.len()),
+        Some(2),
+        "勾选后应缓存含子文件夹的列表"
+    );
+
+    // 取消：状态全部复位，下次打开又是默认不勾选。
+    let pos = texts
+        .iter()
+        .find(|(text, _)| text == "取消")
+        .map(|(_, pos)| *pos)
+        .expect("确认框应有取消按钮");
+    let mut clicked = input.clone();
+    clicked.events.push(pointer_button(pos, true));
+    clicked.events.push(pointer_button(pos, false));
+    batch_confirm_frame(&ctx, &clicked, &mut app);
+    assert!(app.embed_batch_dir.is_none(), "取消后应收起确认框");
+    assert!(!app.embed_batch_recursive, "取消后勾选状态应复位");
+    assert!(!app.embed_batch_raw, "取消后 RAW 勾选状态应复位");
+    assert!(app.embed_batch_list.is_none(), "取消后应清掉缓存");
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// 批量确认框：默认不勾选 RAW；勾选后列表里才有相机 RAW 文件。
+#[test]
+fn batch_confirm_checkbox_includes_raw_files() {
+    let dir = std::env::temp_dir().join("photo-viewer-batch-raw");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("root.png"), b"x").unwrap();
+    std::fs::write(dir.join("shot.ARW"), b"x").unwrap();
+
+    let mut app = PhotoViewer::new();
+    app.embed_store_dir = dir.join("store");
+    app.embed_batch_dir = Some(dir.clone());
+    app.embed_batch_recursive = false;
+    app.embed_batch_raw = false;
+    app.embed_batch_list = None;
+
+    let ctx = egui::Context::default();
+    ctx.set_fonts(egui::FontDefinitions::empty());
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1100.0, 760.0),
+        )),
+        ..Default::default()
+    };
+
+    // 默认不勾选：RAW 不进列表。
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        texts = batch_confirm_frame(&ctx, &input, &mut app);
+    }
+    assert!(
+        texts
+            .iter()
+            .any(|(text, _)| text.contains("当前文件夹里的 1 张")),
+        "未勾选 RAW 时不应计入：{texts:?}"
+    );
+    assert!(!app.embed_batch_raw, "默认不应勾选 RAW");
+    let list = app.embed_batch_list.clone().expect("应已枚举列表");
+    assert!(
+        !list.iter().any(|path| crate::raw::is_raw_path(path)),
+        "未勾选时列表里不应有 RAW"
+    );
+
+    // 点 RAW 勾选框：列表里才有 RAW。
+    let pos = texts
+        .iter()
+        .find(|(text, _)| text.contains("包含 RAW 文件"))
+        .map(|(_, pos)| *pos)
+        .expect("确认框应有包含 RAW 的勾选框");
+    let mut clicked = input.clone();
+    clicked.events.push(pointer_button(pos, true));
+    clicked.events.push(pointer_button(pos, false));
+    batch_confirm_frame(&ctx, &clicked, &mut app);
+    assert!(app.embed_batch_raw, "点过勾选框应变为勾选");
+    let texts = batch_confirm_frame(&ctx, &input, &mut app);
+    assert!(
+        texts
+            .iter()
+            .any(|(text, _)| text.contains("当前文件夹里的 2 张")),
+        "勾选后应把 RAW 算进来：{texts:?}"
+    );
+    let list = app.embed_batch_list.clone().expect("应已重算列表");
+    assert_eq!(list.len(), 2, "勾选后列表应含 RAW");
+    assert!(
+        list.iter().any(|path| crate::raw::is_raw_path(path)),
+        "勾选后列表里应有 RAW"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }

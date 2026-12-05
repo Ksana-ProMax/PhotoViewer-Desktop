@@ -384,6 +384,30 @@ fn similar_non_empty_db_has_no_empty_hint() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// 相机 RAW 也要能出缩略图：样张不在时跳过。
+#[test]
+fn similar_load_thumb_handles_raw_sample() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tools")
+        .join("Sony - ILCE-7CM2 - 14bit (4_3).ARW");
+    if !path.exists() {
+        eprintln!("跳过：样张不存在 {}", path.display());
+        return;
+    }
+    let thumb = load_thumb(&path).expect("RAW 应能解出缩略图");
+    assert!(
+        thumb.width <= THUMB_SIZE as usize && thumb.height <= THUMB_SIZE as usize,
+        "缩略图不应超过上限：{}x{}",
+        thumb.width,
+        thumb.height
+    );
+    assert_eq!(
+        thumb.pixels.len(),
+        thumb.width * thumb.height * 4,
+        "缩略图应是 RGBA8"
+    );
+}
+
 /// 搜索栏里提示加载，搜索栏下提示搜索中，校验阶段两者都不显示。
 #[test]
 fn similar_panel_shows_phase_hints() {

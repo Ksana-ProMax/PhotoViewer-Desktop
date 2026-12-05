@@ -7,6 +7,22 @@ use crate::embedding::EmbeddingEngine;
 use crate::embedding_store::{self, EmbeddingStore};
 use crate::embedding_worker;
 use crate::gallery;
+use crate::model_paths::ModelGroup;
+
+/// 按勾选组合枚举批量计算的图片：未勾选 RAW 时去掉相机 RAW 文件。
+fn batch_image_list(dir: &Path, recursive: bool, include_raw: bool) -> Vec<PathBuf> {
+    let list = if recursive {
+        gallery::list_images_recursive(dir)
+    } else {
+        gallery::list_images(dir)
+    };
+    if include_raw {
+        return list;
+    }
+    list.into_iter()
+        .filter(|path| !crate::raw::is_raw_path(path))
+        .collect()
+}
 
 /// 后台探测 GPU 可用性：探测要建 DirectML 会话，放到界面上会卡住首帧。
 pub(super) fn spawn_gpu_probe() -> Receiver<bool> {
@@ -67,6 +83,10 @@ impl PhotoViewer {
             self.status = Some(format!("无法保存向量：{err}"));
             return;
         }
+        // 模型文件缺失时先确认下载：不让后台线程去报「模型无法使用」。
+        if !self.ensure_models(ModelGroup::Embed, "向量计算") {
+            return;
+        }
         self.embed_pending = Some(EmbedRequest::Single(path));
         self.dispatch_embed_pending();
     }
@@ -88,13 +108,24 @@ impl PhotoViewer {
             .parent()
             .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let paths = gallery::list_images(dir);
-        if paths.is_empty() {
-            self.status = Some("当前文件夹里没有图片".to_string());
+        // 模型文件缺失时先确认下载：不让后台线程去报「模型无法使用」。
+        if !self.ensure_models(ModelGroup::Embed, "向量计算") {
             return;
         }
-        eprintln!("[embed] 批量计算请求：{} 张", paths.len());
-        self.embed_batch_confirm = Some(paths);
+        // 本层没有图片也照常打开确认框：子文件夹里可能有图片。
+        eprintln!("[embed] 批量计算请求，目录 {}", dir.display());
+        self.embed_batch_dir = Some(dir.to_path_buf());
+        self.embed_batch_recursive = false;
+        self.embed_batch_raw = false;
+        self.embed_batch_list = None;
+    }
+
+    /// 收起批量确认框：清掉目录、勾选状态与列表缓存。
+    fn close_batch_confirm(&mut self) {
+        self.embed_batch_dir = None;
+        self.embed_batch_recursive = false;
+        self.embed_batch_raw = false;
+        self.embed_batch_list = None;
     }
 
     /// 提交挂起的请求：GPU 还没探测完就等着，没有 GPU 时交给 CPU 确认框。
@@ -111,7 +142,7 @@ impl PhotoViewer {
             Some(false) => {
                 if !self.allow_cpu() {
                     self.embed_pending = None;
-                    self.embed_batch_confirm = None;
+                    self.close_batch_confirm();
                     self.refuse_cpu_inference("向量计算");
                 }
                 return;
@@ -398,22 +429,44 @@ impl PhotoViewer {
         if cancel || response.should_close() {
             eprintln!("[embed] 已取消 CPU 计算");
             self.embed_pending = None;
-            self.embed_batch_confirm = None;
+            self.close_batch_confirm();
         }
     }
 
     /// 批量计算的确认框：确认后才开始整个文件夹的计算。
+    ///
+    /// 列表按勾选组合枚举一次并缓存；勾选变化后下一帧重算。
     pub(super) fn embed_batch_confirm(&mut self, ctx: &egui::Context) {
-        let Some(paths) = self.embed_batch_confirm.clone() else {
+        let Some(dir) = self.embed_batch_dir.clone() else {
             return;
         };
+        if self.embed_batch_list.is_none() {
+            let list = batch_image_list(&dir, self.embed_batch_recursive, self.embed_batch_raw);
+            eprintln!(
+                "[embed] 批量确认框列表：{} 张（子文件夹 {}，RAW {}）",
+                list.len(),
+                self.embed_batch_recursive,
+                self.embed_batch_raw
+            );
+            self.embed_batch_list = Some(list);
+        }
+        let count = self.embed_batch_list.as_ref().map(|list| list.len()).unwrap_or(0);
         let bg = self.settings.background;
+        let mut recursive = self.embed_batch_recursive;
+        let mut raw = self.embed_batch_raw;
         let mut cancel = false;
         let mut confirm = false;
         let response = egui::Modal::new(egui::Id::unique("embed_batch_confirm"))
             .frame(window_frame(ctx, bg))
             .show(ctx, |ui| {
-                ui.label(format!("将为当前文件夹里的 {} 张图片计算向量。", paths.len()));
+                let scope = if recursive {
+                    "当前文件夹及其子文件夹"
+                } else {
+                    "当前文件夹"
+                };
+                ui.label(format!("将为{scope}里的 {count} 张图片计算向量。"));
+                ui.checkbox(&mut recursive, "包含子文件夹的图片");
+                ui.checkbox(&mut raw, "包含 RAW 文件");
                 ui.label("批量计算期间不能使用其它模型，也不能覆盖原图。");
                 ui.horizontal(|ui| {
                     if ui.button("取消").clicked() {
@@ -424,21 +477,37 @@ impl PhotoViewer {
                     }
                 });
             });
+        // 勾选变了：作废缓存，下一帧按新组合重新枚举。
+        if recursive != self.embed_batch_recursive || raw != self.embed_batch_raw {
+            self.embed_batch_recursive = recursive;
+            self.embed_batch_raw = raw;
+            self.embed_batch_list = None;
+        }
         if confirm {
-            self.embed_batch_confirm = None;
+            // 确认时按当前勾选取列表：勾选刚翻开的这一帧缓存可能还没重算。
+            let list = self
+                .embed_batch_list
+                .clone()
+                .unwrap_or_else(|| batch_image_list(&dir, recursive, raw));
+            self.close_batch_confirm();
+            if list.is_empty() {
+                eprintln!("[embed] 没有可计算向量的图片，已放弃批量计算");
+                self.status = Some("没有可计算向量的图片".to_string());
+                return;
+            }
             // 批量开始前再预检一次权限：存不下就不算。
             if let Err(err) = embedding_store::ensure_writable(&self.embed_store_dir) {
                 eprintln!("[embed] 存储目录不可写，已放弃批量计算：{err}");
                 self.status = Some(format!("无法保存向量：{err}"));
                 return;
             }
-            self.embed_pending = Some(EmbedRequest::Batch(paths));
+            self.embed_pending = Some(EmbedRequest::Batch(list));
             self.dispatch_embed_pending();
             return;
         }
         if cancel || response.should_close() {
             eprintln!("[embed] 已取消批量计算");
-            self.embed_batch_confirm = None;
+            self.close_batch_confirm();
         }
     }
 

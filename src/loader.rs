@@ -357,17 +357,7 @@ impl Loader {
 
 fn decode(path: &PathBuf) -> Result<RgbaImage, String> {
     // 相机 RAW 走专用解码：image crate 不认识这些格式。
-    if crate::raw::is_raw_path(path) {
-        return crate::raw::decode(path);
-    }
-    let reader = image::ImageReader::open(path)
-        .map_err(|err| format!("无法打开文件: {err}"))?
-        .with_guessed_format()
-        .map_err(|err| format!("无法识别图片格式: {err}"))?;
-    reader
-        .decode()
-        .map(|img| img.to_rgba8())
-        .map_err(|err| format!("解码失败: {err}"))
+    crate::raw::decode_rgba(path)
 }
 
 /// 缩到比原图小才用盒式平均：尺寸不变或放大都不适用。

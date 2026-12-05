@@ -33,7 +33,7 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = [
     "directml",
 ] }
 ndarray = "0.17"
-# VLM 清单（models/vlm_manifest.json）解析：与 Python 基准对齐解码参数。
+# VLM 清单（models/LFM2.5-VL/vlm_manifest.json）解析：与 Python 基准对齐解码参数。
 serde_json = "1"
 # SigLIP2 分词：tokenizers crate 与 HuggingFace fast tokenizer 同源，token id 完全一致。
 # 关掉默认特性（onig/esaxx_fast/progressbar/http），避免引入 C 依赖与多余编译产物。
@@ -42,6 +42,9 @@ tokenizers = { version = "0.21", default-features = false, features = ["fancy-re
 md-5 = "0.10"
 # fp16：向量按半精度落盘省一半空间，读出时还原成 f32。
 half = "2"
+# 模型文件下载：从 ModelScope 拉取缺失的运行时模型。
+# 只用 native-tls（系统 TLS），关掉默认的 rustls/gzip，不引入新依赖树。
+ureq = { version = "3.5", default-features = false, features = ["native-tls"] }
 
 # 控制台句柄 API：GUI 子系统下接管 stderr，把 eprintln! 落到日志文件。
 # 该版本已由 eframe 间接引入，不产生额外下载。

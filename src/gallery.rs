@@ -25,6 +25,35 @@ pub fn list_images(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+/// 列出目录及其所有子目录下的图片：逐层按文件名自然排序。
+///
+/// 只进真实子目录，不跟随符号链接，避免目录成环时无限递归。
+pub fn list_images_recursive(dir: &Path) -> Vec<PathBuf> {
+    perf_scope!("递归枚举目录图片");
+    let mut out = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        out.extend(list_images(&current));
+        let mut subdirs = sub_dirs(&current);
+        subdirs.sort_by(|a, b| natural_cmp(&file_name(a), &file_name(b)));
+        // 待办目录是后进先出：倒着压入才能按自然顺序逐层遍历。
+        pending.extend(subdirs.into_iter().rev());
+    }
+    out
+}
+
+/// 目录下的真实子目录：符号链接指向的目录不算。
+fn sub_dirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
 fn is_image(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -149,6 +178,46 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["a.ARW", "b.nef", "c.png"]);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 递归枚举要带上所有子目录的图片，非图片与空目录都不算。
+    #[test]
+    fn list_images_recursive_walks_subfolders() {
+        let dir = std::env::temp_dir().join("photo-viewer-gallery-recursive-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub2")).unwrap();
+        std::fs::create_dir_all(dir.join("sub1").join("deep")).unwrap();
+        std::fs::create_dir_all(dir.join("empty")).unwrap();
+        for name in ["root2.png", "root10.png", "note.txt"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        std::fs::write(dir.join("sub1").join("a.png"), b"x").unwrap();
+        std::fs::write(dir.join("sub1").join("deep").join("b.png"), b"x").unwrap();
+        std::fs::write(dir.join("sub2").join("c.png"), b"x").unwrap();
+
+        let files = list_images_recursive(&dir);
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&dir)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "root2.png",
+                "root10.png",
+                "sub1/a.png",
+                "sub1/deep/b.png",
+                "sub2/c.png"
+            ],
+            "应按层遍历并带上全部子目录图片"
+        );
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

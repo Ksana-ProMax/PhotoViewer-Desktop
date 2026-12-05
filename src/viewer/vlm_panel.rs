@@ -3,6 +3,7 @@
 use super::*;
 use super::widgets::*;
 
+use crate::model_paths::ModelGroup;
 use crate::vlm::VlmEngine;
 
 impl PhotoViewer {
@@ -158,6 +159,10 @@ impl PhotoViewer {
             self.status = Some("没有可用的图片".to_string());
             return;
         };
+        // 模型文件缺失时先确认下载：不让后台线程去报「模型无法使用」。
+        if !self.ensure_models(ModelGroup::Vlm, "AI 对话") {
+            return;
+        }
         // CPU 推理很慢，先确认再开始；禁用 CPU 推理时直接拒绝并弹窗。
         if matches!(self.vlm_probe_backend(), Backend::Cpu) {
             if !self.allow_cpu() {

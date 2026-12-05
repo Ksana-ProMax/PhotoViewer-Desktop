@@ -116,6 +116,8 @@ impl EmbeddingEngine {
     }
 
     /// 从文件解码 → L2 归一化后的 1024 维向量（解码失败返回 Err）。
+    ///
+    /// 只给校验工具用：批量计算走 `embedding_worker`，那里的解码认识相机 RAW。
     pub fn embed_image_file(&mut self, path: &Path) -> Result<Vec<f32>, String> {
         let decoded = image::open(path)
             .map_err(|e| format!("解码图片失败（{}）：{e}", path.display()))?;
